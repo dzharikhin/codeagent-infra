@@ -279,6 +279,8 @@ class DevcontainerGenerator(FileGenerator):
         directory (workspace-relative at initializeCommand runtime).
         The quoted delimiter keeps the content byte-for-byte verbatim —
         no shell expansion and no backslash-sequence interpretation.
+        A ``mkdir -p`` guard ensures the gitignored ``runtime_data/``
+        exists on config worktrees recreated from a pushed branch.
 
         Args:
             agent_tool: Agent tool name ("opencode" | "qwen" | "dsh")
@@ -316,7 +318,8 @@ class DevcontainerGenerator(FileGenerator):
         else:
             dockerfile_content = dockerfile_content.replace("{{PODMAN_SUPPORT}}\n", "")
         return (
-            f"cat > {spec.config_dirname}/runtime_data/Dockerfile"
+            f"mkdir -p {spec.config_dirname}/runtime_data"
+            f" && cat > {spec.config_dirname}/runtime_data/Dockerfile"
             f" <<'OCF_DOCKERFILE_EOF'\n"
             f"{dockerfile_content}"
             "OCF_DOCKERFILE_EOF"

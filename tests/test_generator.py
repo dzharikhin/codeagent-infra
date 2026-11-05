@@ -327,6 +327,34 @@ class TestDevcontainerGenerator:
         assert body == expected
         assert "mount -o remount,rw /proc/sys" in body
 
+    def test_initializer_creates_missing_runtime_data_dir(self, tmp_path: Path):
+        """The initializer must self-heal on config worktrees recreated
+        from a pushed branch: runtime_data/ is gitignored, so the cat
+        heredoc needs a mkdir -p guard to find its target."""
+        (tmp_path / ".opencode").mkdir()
+        ctx = _make_generation_context(tmp_path, optional_features=["docker"])
+        gen = DevcontainerGenerator()
+        gen.generate(ctx)
+        initialize = json.loads(
+            (tmp_path / ".opencode" / "devcontainer.json").read_text()
+        )["initializeCommand"]
+        assert initialize.startswith(
+            "mkdir -p .opencode/runtime_data && cat > .opencode/runtime_data"
+        )
+        assert not (tmp_path / ".opencode" / "runtime_data").exists()
+        proc = subprocess.run(
+            ["sh", "-c", initialize],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, proc.stderr
+        dockerfile = tmp_path / ".opencode" / "runtime_data" / "Dockerfile"
+        assert dockerfile.is_file()
+        body = initialize.split("<<'OCF_DOCKERFILE_EOF'\n", 1)[1]
+        body = body.rsplit("OCF_DOCKERFILE_EOF", 1)[0]
+        assert dockerfile.read_text() == body
+
     def test_podman_caps_wrapper_script_valid_shell(self, tmp_path: Path):
         """The baked wrapper script must be valid POSIX shell and exec
         podman on both branches. The script is reconstructed here exactly
