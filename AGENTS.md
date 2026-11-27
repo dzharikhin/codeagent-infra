@@ -111,9 +111,14 @@ All commands require a valid framework repository (installed via
 - `ocframework reconfigure [--tool <t>] [--same]` — reconcile features/env
   (host mirror paths, `GRADLE_OPTS`), re-render the Dockerfile-generating
   `initializeCommand` from current framework code (migrating legacy keys
-  such as `docker-in-docker:2`), rebuild the image, update the cache,
+  such as `docker-in-docker:2`), rebuild the image only when necessary
+  (devcontainer.json changed during the reconcile, or the cached image is
+  missing; runtime-only changes — ports, `.env`, compose — keep the image,
+  decision in `_image_rebuild_reason`), update the cache on rebuild,
   best-effort remove the existing container; never starts containers.
   Prompts are interactive-TTY only; `--same` forces non-interactive.
+  Upstream drift (newer base image, agent `latest` release) is not
+  detected — `launch --force` forces a fresh build.
 - `ocframework --version` — version and configuration status.
 
 Multiple harnesses coexist — one per tool (`.opencode/`, `.qwen/`, `.dsh/`),

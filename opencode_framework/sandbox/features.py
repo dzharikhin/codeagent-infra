@@ -450,6 +450,6 @@ def update_features(
             changed = True
 
     if not changed:
-        typer.echo("No changes; rebuilding with current configuration.")
+        typer.echo("No changes; configuration is up to date.")
 
     return changed

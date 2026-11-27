@@ -543,6 +543,146 @@ class TestReconfigure:
         assert calls["args"][0].name == ".qwen"
         assert calls["args"][2] == "qwen"
 
+    def test_reconfigure_skips_build_when_devcontainer_unchanged(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """An unchanged devcontainer.json with a live cached image skips the build."""
+        self._setup_repo(tmp_path)
+        (tmp_path / ".opencode" / "devcontainer.json").write_text("{}\n")
+        app_module = self._patch_launch_deps(monkeypatch, tmp_path)
+        monkeypatch.setattr(app_module, "load_image_id", lambda d: "sha256:cached")
+
+        builds: list = []
+        monkeypatch.setattr(
+            app_module, "_build_image", lambda *a, **kw: builds.append(a) or "sha256:x"
+        )
+        saved: list = []
+        monkeypatch.setattr(
+            app_module, "save_image_id", lambda d, image_id: saved.append(image_id)
+        )
+        monkeypatch.setattr(app_module, "update_features", lambda *a, **kw: False)
+
+        from typer.testing import CliRunner
+
+        result = CliRunner().invoke(app_module.app, ["reconfigure"])
+
+        assert result.exit_code == 0
+        assert builds == []
+        assert saved == []
+        assert "Keeping existing image: sha256:cached" in result.output
+        assert "Image kept: sha256:cached" in result.output
+
+    def test_reconfigure_rebuilds_when_devcontainer_changes(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """A devcontainer.json change during the reconcile forces a rebuild."""
+
+        def fake_update(config_dir, *args, **kwargs):
+            (config_dir / "devcontainer.json").write_text(
+                '{"features": {"ghcr.io/devcontainers/features/python:1": {}}}\n'
+            )
+            return True
+
+        self._setup_repo(tmp_path)
+        (tmp_path / ".opencode" / "devcontainer.json").write_text("{}\n")
+        app_module = self._patch_launch_deps(monkeypatch, tmp_path)
+        monkeypatch.setattr(app_module, "load_image_id", lambda d: "sha256:cached")
+        monkeypatch.setattr(app_module, "update_features", fake_update)
+
+        builds: list = []
+        monkeypatch.setattr(
+            app_module, "_build_image", lambda *a, **kw: builds.append(1) or "sha256:x"
+        )
+        saved: list = []
+        monkeypatch.setattr(
+            app_module, "save_image_id", lambda d, image_id: saved.append(image_id)
+        )
+
+        from typer.testing import CliRunner
+
+        result = CliRunner().invoke(app_module.app, ["reconfigure"])
+
+        assert result.exit_code == 0
+        assert builds == [1]
+        assert saved == ["sha256:x"]
+        assert "devcontainer.json changed" in result.output
+        assert "Image rebuilt: sha256:x" in result.output
+
+    def test_reconfigure_rebuilds_when_cached_image_missing(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """Unchanged devcontainer.json but no cached image ID: rebuild."""
+        self._setup_repo(tmp_path)
+        (tmp_path / ".opencode" / "devcontainer.json").write_text("{}\n")
+        app_module = self._patch_launch_deps(monkeypatch, tmp_path)
+
+        builds: list = []
+        monkeypatch.setattr(
+            app_module, "_build_image", lambda *a, **kw: builds.append(1) or "sha256:x"
+        )
+        monkeypatch.setattr(app_module, "update_features", lambda *a, **kw: False)
+
+        from typer.testing import CliRunner
+
+        result = CliRunner().invoke(app_module.app, ["reconfigure"])
+
+        assert result.exit_code == 0
+        assert builds == [1]
+        assert "no cached image ID" in result.output
+
+    def test_reconfigure_rebuilds_when_devcontainer_invalid(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """An unparseable devcontainer.json keeps the loud rebuild path."""
+        self._setup_repo(tmp_path)
+        (tmp_path / ".opencode" / "devcontainer.json").write_text("{not json\n")
+        app_module = self._patch_launch_deps(monkeypatch, tmp_path)
+        monkeypatch.setattr(app_module, "load_image_id", lambda d: "sha256:cached")
+
+        builds: list = []
+        monkeypatch.setattr(
+            app_module, "_build_image", lambda *a, **kw: builds.append(1) or "sha256:x"
+        )
+        monkeypatch.setattr(app_module, "update_features", lambda *a, **kw: False)
+
+        from typer.testing import CliRunner
+
+        result = CliRunner().invoke(app_module.app, ["reconfigure"])
+
+        assert result.exit_code == 0
+        assert builds == [1]
+        assert "devcontainer.json is invalid" in result.output
+
+    def test_reconfigure_skip_still_removes_stale_container(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """A skipped build must still remove the running container."""
+        self._setup_repo(tmp_path)
+        (tmp_path / ".opencode" / "devcontainer.json").write_text("{}\n")
+        app_module = self._patch_launch_deps(monkeypatch, tmp_path)
+        monkeypatch.setattr(app_module, "load_image_id", lambda d: "sha256:cached")
+        monkeypatch.setattr(
+            app_module,
+            "_get_container_status",
+            lambda name, env: "running",
+        )
+        removed: list = []
+        monkeypatch.setattr(
+            app_module,
+            "_remove_container",
+            lambda name, env: removed.append(name) or True,
+        )
+        monkeypatch.setattr(app_module, "update_features", lambda *a, **kw: False)
+        monkeypatch.setattr(app_module, "_build_image", lambda *a, **kw: "sha256:x")
+
+        from typer.testing import CliRunner
+
+        result = CliRunner().invoke(app_module.app, ["reconfigure"])
+
+        assert result.exit_code == 0
+        assert removed == ["ocf_repo"]
+        assert "Image kept" in result.output
+
     def test_launch_does_not_call_update_features(self, tmp_path: Path, monkeypatch):
         """Plain launch must never trigger the interactive feature prompt."""
         self._setup_repo(tmp_path)

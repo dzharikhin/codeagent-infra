@@ -158,7 +158,7 @@ When run interactively (stdin is a TTY), `reconfigure` offers to **add or remove
 
 On every run — interactive or not — `reconfigure` also re-renders the Dockerfile-generating `initializeCommand` in `devcontainer.json` from the current framework code (migrating legacy feature keys such as `docker-in-docker:2` to the podman engine along the way), so image-level fixes propagate to the rebuilt image without a re-init.
 
-After the prompts it rebuilds the image, updates the cached image ID and removes the tool's existing container (it never starts containers) — the next `ocframework launch` picks up the new image.
+After the prompts it rebuilds the image only when necessary — when `devcontainer.json` changed during the reconcile or the cached image is gone. Runtime-only changes (port mappings, `.env`, compose) keep the existing image. It updates the cached image ID on rebuild and removes the tool's existing container (it never starts containers) — the next `ocframework launch` picks up the new configuration. Upstream drift (a newer base image or agent `latest` release) is not detected: `launch --force` forces a fresh build.
 
 In a non-interactive context (e.g. CI, piped stdin) the prompts are skipped and the detected configuration is kept, but the reconciliation still runs (Dockerfile content, compose, `.env`) before the rebuild.
 

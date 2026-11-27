@@ -53,11 +53,14 @@ Maven and/or Gradle as build tools. The current settings are shown as defaults, 
 toggle features on or off. Only the feature-dependent parts of `devcontainer.json` and
 `docker-compose.yaml` are updated; manual customizations are preserved. In a non-interactive
 context the prompt is skipped; pass `--same` to force that mode even on a TTY
-(keep the current selection, reconcile + rebuild without prompting).
+(keep the current selection, reconcile without prompting).
 
-After the prompts it rebuilds the image, updates the cached image ID and removes the
-tool's existing container (it never starts containers) — the next `launch` picks up the
-new image.
+After the prompts it rebuilds the image only when necessary — `devcontainer.json` changed
+during the reconcile or the cached image is gone. Runtime-only changes (port mappings,
+`.env`, compose) keep the existing image. It updates the cached image ID on rebuild and
+removes the tool's existing container (it never starts containers) — the next `launch`
+picks up the new configuration. Upstream drift (a newer base image or agent `latest`
+release) is not detected; `launch --force` forces a fresh build.
 
 Plain `launch` self-heals: when the cached image is missing (e.g. pruned by a Docker
 cleanup), it rebuilds automatically. `launch --force` removes any existing container and

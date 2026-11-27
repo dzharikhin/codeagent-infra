@@ -2126,6 +2126,51 @@ def _echo_usage_commands(agent_tool: str, config_dir: Optional[Path] = None) -> 
         )
 
 
+def _image_rebuild_reason(
+    dc_before: Optional[str],
+    dc_after: Optional[str],
+    config_dir: Path,
+    subprocess_env: dict,
+) -> Optional[str]:
+    """Decide whether ``reconfigure`` must rebuild the cached image.
+
+    The image is built from ``devcontainer.json`` alone (features plus
+    the Dockerfile-generating ``initializeCommand``), so a reconcile
+    that leaves that file byte-identical cannot change the image:
+    runtime-only files (``.env``, ``docker-compose.yaml``) never feed
+    the build. Unknown states — a missing/unreadable/invalid
+    devcontainer.json or a cached image gone from Docker — always
+    rebuild, keeping the loud failure semantics of the unconditional
+    build this replaces.
+
+    Args:
+        dc_before: devcontainer.json content before the reconcile, or
+            None when it could not be read
+        dc_after: devcontainer.json content after the reconcile, or
+            None when it can no longer be read
+        config_dir: The tool's config worktree directory (image ID cache)
+        subprocess_env: Environment for the docker inspect subprocess
+
+    Returns:
+        None when the cached image can be kept, otherwise the reason
+        (used verbatim in the rebuild log line).
+    """
+    if dc_after is None:
+        return "devcontainer.json is missing or unreadable"
+    try:
+        json.loads(dc_after)
+    except ValueError:
+        return "devcontainer.json is invalid"
+    if dc_before != dc_after:
+        return "devcontainer.json changed"
+    image_id = load_image_id(config_dir)
+    if not image_id:
+        return "no cached image ID"
+    if not _inspect_image_id(image_id, subprocess_env):
+        return f"cached image {image_id} is not present in Docker"
+    return None
+
+
 @app.command()
 def reconfigure(
     tool: Optional[str] = typer.Option(
@@ -2146,16 +2191,20 @@ def reconfigure(
         "--same",
         help=(
             "Run non-interactively like redirected stdin: keep the current "
-            "feature/port selection, skip prompts, only reconcile + rebuild"
+            "feature/port selection, skip prompts, only reconcile (the "
+            "image rebuilds only when devcontainer.json changed)"
         ),
     ),
 ) -> None:
     """Reconfigure an existing framework harness interactively.
 
     Prompts for devcontainer feature changes (docker/python/nodejs/java/ssh,
-    Maven/Gradle for Java) and port mappings, rebuilds the image, updates
-    the cached image ID and removes the tool's existing container (never
-    starts one) so the next launch picks up the new image. Feature prompts
+    Maven/Gradle for Java) and port mappings, reconciles devcontainer.json,
+    .env and docker-compose.yaml, and removes the tool's existing container
+    (never starts one) so the next launch picks up the new configuration.
+    The image rebuild is conditional: it runs only when devcontainer.json
+    changed during the reconcile or the cached image is gone — runtime-only
+    changes (ports, .env, compose) keep the existing image. Feature prompts
     are skipped silently when stdin is not a TTY; --same forces the same
     non-interactive mode even on a TTY.
     """
@@ -2224,11 +2273,12 @@ def reconfigure(
 
     # Caps-mode detection (honors --docker-context via subprocess_env),
     # gated on the current devcontainer.json feature set: with the docker
-    # feature selected a detection failure is a hard error.
+    # feature selected a detection failure is a hard error. The text is
+    # kept (not just the parsed features) for the rebuild decision below.
+    dc_before: Optional[str] = None
     try:
-        current_features = DevcontainerGenerator.detect(
-            json.loads((config_dir / "devcontainer.json").read_text())
-        )
+        dc_before = (config_dir / "devcontainer.json").read_text()
+        current_features = DevcontainerGenerator.detect(json.loads(dc_before))
     except (OSError, ValueError):
         current_features = []
     podman_caps, remote_user = _detect_podman_caps_or_exit(
@@ -2250,9 +2300,28 @@ def reconfigure(
             fg=typer.colors.GREEN,
         )
 
-    typer.echo("Building devcontainer image...")
-    image_id = _build_image(config_dir, repo_root, subprocess_env, spec.name)
-    save_image_id(config_dir, image_id)
+    # Build only when necessary: devcontainer.json is the image's sole
+    # input reconciled here (features + the Dockerfile-generating
+    # initializeCommand), so a run that leaves it byte-identical while
+    # the cached image is live cannot change the image — runtime-only
+    # changes (ports, .env, compose) skip the build. Unknown states
+    # fall back to rebuilding so failures stay as loud as before.
+    try:
+        dc_after = (config_dir / "devcontainer.json").read_text()
+    except OSError:
+        dc_after = None
+    rebuild_reason = _image_rebuild_reason(
+        dc_before, dc_after, config_dir, subprocess_env
+    )
+
+    image_id: Optional[str]
+    if rebuild_reason is not None:
+        typer.echo(f"Building devcontainer image ({rebuild_reason})...")
+        image_id = _build_image(config_dir, repo_root, subprocess_env, spec.name)
+        save_image_id(config_dir, image_id)
+    else:
+        image_id = load_image_id(config_dir)
+        typer.echo(f"Keeping existing image: {image_id}")
 
     container_name = _extract_container_name(compose_path)
     if container_name and _get_container_status(container_name, subprocess_env):
@@ -2271,7 +2340,10 @@ def reconfigure(
             )
 
     typer.secho("Reconfiguration complete!", fg=typer.colors.GREEN)
-    typer.echo(f"Image rebuilt: {image_id}")
+    if rebuild_reason is not None:
+        typer.echo(f"Image rebuilt: {image_id}")
+    else:
+        typer.echo(f"Image kept: {image_id}")
     typer.echo("Run 'ocframework launch' to start a session.")
     _echo_usage_commands(spec.name, config_dir)
 
