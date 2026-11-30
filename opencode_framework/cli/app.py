@@ -40,6 +40,12 @@ from opencode_framework.config import discover_global_settings, host_ssh_dir_pat
 from opencode_framework.exceptions import PortAllocationError
 from opencode_framework.generators.documentation import DocumentationGenerator
 from opencode_framework.generators.orchestrator import GenerationOrchestrator
+from opencode_framework.generators.templates import (
+    SSH_AGENT_MOUNT_LINE,
+    SSH_AGENT_SOCK_ENV_LINE,
+    SSH_AGENT_SOCKET_NAME,
+    SSH_MOUNT_LINE,
+)
 from opencode_framework.git_ops import (
     get_current_branch,
     get_repo_root,
@@ -63,11 +69,16 @@ from opencode_framework.sandbox.runtime import (
     EnvError,
     build_docker_env,
     detect_daemon_rootless,
+    host_ssh_agent_dir,
+    host_ssh_agent_socket,
+    is_live_ssh_agent_socket,
     load_env_with_overrides,
     load_image_id,
     parse_cli_env_vars,
+    prepare_ssh_agent_dir,
     remove_image_id,
     save_image_id,
+    ssh_agent_start_commands,
     validate_runtime_context,
 )
 from opencode_framework.sandbox.watchdog import ContainerExitWatchdog
@@ -609,6 +620,16 @@ def init(
         typer.secho(
             f"Updated {spec.config_dirname}/.env (REMOTE_USER={remote_user})",
             fg=typer.colors.GREEN,
+        )
+
+    # Ensure the fixed ssh-agent socket directory exists: the start
+    # command printed below works immediately, and Docker never gets
+    # to create a root-owned one for the managed compose mount.
+    if not prepare_ssh_agent_dir(host_ssh_agent_dir()):
+        typer.secho(
+            "Warning: could not create the ssh-agent socket directory at "
+            f"{host_ssh_agent_dir()}; agent forwarding needs it.",
+            fg=typer.colors.YELLOW,
         )
 
     typer.secho("Initialization complete!", fg=typer.colors.GREEN)
@@ -1535,6 +1556,114 @@ def _write_env_line(env_path: Path, key: str, value: str) -> bool:
     return True
 
 
+def _validate_ssh_mounts(
+    compose_text: str, final_env: Dict[str, str]
+) -> Tuple[List[str], bool]:
+    """Validate the ssh mounts for launch.
+
+    Two hard errors:
+
+    - a legacy whole-directory ``~/.ssh`` mount in the compose file
+      (pre per-file harnesses): it exposes private key material to the
+      sandbox and must be migrated via ``reconfigure`` first
+    - an allowlisted file missing on the host: docker's short bind
+      syntax would silently create a directory at the missing host
+      path, corrupting ``~/.ssh``
+
+    The ssh-agent footprint (static managed lines) is absent on
+    harnesses generated before agent forwarding: a YELLOW fail-open
+    note recommends ``reconfigure``. Present but unresolvable
+    ``OCF_SSH_AGENT_DIR`` (empty in the environment while the mount
+    line interpolates ``${OCF_SSH_AGENT_DIR}``) is a hard error — an
+    empty bind source breaks every compose invocation.
+
+    Args:
+        compose_text: Current docker-compose.yaml content
+        final_env: Merged launch environment (path variable source)
+
+    Returns:
+        Tuple of (the allowlist of files mounted from ~/.ssh — possibly
+        empty —, whether the ssh-agent footprint is present)
+
+    Raises:
+        typer.Exit: On the hard errors above.
+    """
+    if SSH_MOUNT_LINE in compose_text:
+        typer.secho(
+            "Error: docker-compose.yaml still mounts the whole host "
+            "~/.ssh directory (legacy ssh feature format), which exposes "
+            "private key material to the sandbox.",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        typer.secho(
+            "Remediation: run 'ocframework reconfigure' to migrate to per-file mounts.",
+            fg=typer.colors.YELLOW,
+            err=True,
+        )
+        raise typer.Exit(1)
+
+    ssh_files = ComposeGenerator.detect_ssh_files(compose_text)
+    problems: List[str] = []
+    if ssh_files:
+        ssh_dir_raw = final_env.get("OCF_SSH_DIR_PATH", "").strip()
+        if not ssh_dir_raw:
+            problems.append("OCF_SSH_DIR_PATH is not set in the environment")
+        else:
+            ssh_dir = Path(ssh_dir_raw)
+            if not ssh_dir.is_dir():
+                problems.append(
+                    f"OCF_SSH_DIR_PATH does not point at a directory: {ssh_dir_raw}"
+                )
+            else:
+                problems.extend(
+                    f"allowlisted ssh file is missing on the host: {rel}"
+                    for rel in ssh_files
+                    if not (ssh_dir / rel).is_file()
+                )
+    if problems:
+        typer.secho(
+            "Error: invalid ssh file mounts in docker-compose.yaml:",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        for problem in problems:
+            typer.secho(f"  {problem}", fg=typer.colors.RED, err=True)
+        typer.secho(
+            "Remediation: run 'ocframework reconfigure' to refresh the "
+            "allowlist (launch never creates missing host paths).",
+            fg=typer.colors.YELLOW,
+            err=True,
+        )
+        raise typer.Exit(1)
+
+    has_agent_footprint = (
+        SSH_AGENT_MOUNT_LINE in compose_text and SSH_AGENT_SOCK_ENV_LINE in compose_text
+    )
+    if not has_agent_footprint:
+        typer.secho(
+            "Warning: docker-compose.yaml lacks the ssh-agent socket "
+            "mount (harness generated before agent forwarding); agent "
+            "forwarding is inactive until 'ocframework reconfigure'.",
+            fg=typer.colors.YELLOW,
+        )
+    elif not final_env.get("OCF_SSH_AGENT_DIR", "").strip():
+        typer.secho(
+            "Error: docker-compose.yaml mounts ${OCF_SSH_AGENT_DIR} but "
+            "OCF_SSH_AGENT_DIR is not set in the environment.",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        typer.secho(
+            "Remediation: run 'ocframework reconfigure' (or set the key "
+            "in .env) so the mount resolves to a host directory.",
+            fg=typer.colors.YELLOW,
+            err=True,
+        )
+        raise typer.Exit(1)
+    return ssh_files, has_agent_footprint
+
+
 def _validate_podman_caps_mode(
     compose_text: str,
     final_env: Dict[str, str],
@@ -1892,6 +2021,25 @@ def launch(
         compose_text, final_env, subprocess_env, repo_root.name, spec.name
     )
 
+    # ssh-feature and agent-footprint validation (single point, before
+    # the image build, so both launch paths fail fast). Private key
+    # material never mounts: the legacy whole-directory line and
+    # missing allowlisted files are hard errors. The agent socket mount
+    # is a static compose line (fixed OCF_SSH_AGENT_DIR): launch adds
+    # nothing to `docker compose run` for forwarding — it only prepares
+    # the host directory and reports liveness.
+    ssh_files, ssh_agent_mounted = _validate_ssh_mounts(compose_text, final_env)
+
+    ssh_agent_dir = host_ssh_agent_dir(final_env)
+    ssh_agent_ready = True
+    if ssh_agent_mounted:
+        ssh_agent_ready = prepare_ssh_agent_dir(ssh_agent_dir)
+    ssh_agent_live = (
+        ssh_agent_mounted
+        and ssh_agent_ready
+        and is_live_ssh_agent_socket(ssh_agent_dir / SSH_AGENT_SOCKET_NAME)
+    )
+
     if force and remove_image_id(config_dir):
         typer.echo("Removed cached image ID; image will be rebuilt.")
 
@@ -2034,6 +2182,37 @@ def launch(
     if acp and detected_ports:
         _preflight_acp_ports(detected_ports)
 
+    ssh_notes: List[str] = []
+    if ssh_files:
+        ssh_notes.append(f"~/.ssh mounted read-only ({len(ssh_files)} file(s))")
+    if ssh_agent_live:
+        ssh_notes.append("agent forwarded")
+    if ssh_notes:
+        typer.echo(f"SSH: {'; '.join(ssh_notes)}")
+    if ssh_agent_mounted and not ssh_agent_ready:
+        # Fail-open: the sandbox runs, it just cannot reach any agent.
+        typer.secho(
+            "Warning: could not create the ssh-agent socket directory "
+            f"at {ssh_agent_dir}; the sandbox starts without agent "
+            "forwarding.",
+            fg=typer.colors.YELLOW,
+        )
+    elif ssh_agent_mounted and not ssh_agent_live:
+        # Fail-open (unencrypted mounted keys still work), but
+        # passphrase-protected keys need the agent — show the
+        # idempotent start script. Starting it works even while this
+        # sandbox is running.
+        typer.secho(
+            "Warning: no ssh-agent is listening at "
+            f"{host_ssh_agent_socket(final_env)}; passphrase-protected "
+            "keys will not authenticate inside the sandbox. Start one "
+            "at any time — the running sandbox picks it up without a "
+            "restart:",
+            fg=typer.colors.YELLOW,
+        )
+        for line in ssh_agent_start_commands(host_ssh_agent_socket(final_env)):
+            typer.echo(f"  {line}")
+
     typer.echo(f"Launching {spec.name}...")
 
     args = ctx.args
@@ -2070,6 +2249,11 @@ def launch(
         run_cmd.extend(["--name", container_name])
 
     for key, value in final_env.items():
+        if key == "SSH_AUTH_SOCK":
+            # The managed compose environment entry owns the container
+            # value (the mounted socket path); a raw host path from the
+            # env layer would override it.
+            continue
         run_cmd.extend(["--env", f"{key}={value}"])
 
     run_cmd.append(spec.binary)
@@ -2100,8 +2284,18 @@ def launch(
     raise typer.Exit(run_result.returncode)
 
 
-def _echo_usage_commands(agent_tool: str, config_dir: Optional[Path] = None) -> None:
+def _echo_usage_commands(
+    agent_tool: str,
+    config_dir: Optional[Path] = None,
+    env: Optional[Dict[str, str]] = None,
+) -> None:
     """Print the per-tool command summary shared by init and reconfigure.
+
+    Always includes the idempotent stable-path ssh-agent start script
+    (``ssh_agent_start_commands``: reuse a live agent, replace a stale
+    socket, else start one — a running sandbox picks it up without a
+    restart) and the matching stop command (``ssh-agent -k`` via the
+    socket; ``pkill`` and more detail live in README).
 
     When config_dir is given and has uncommitted changes, also print the
     commit-or-flag hint: launch refuses a dirty config worktree unless
@@ -2110,6 +2304,8 @@ def _echo_usage_commands(agent_tool: str, config_dir: Optional[Path] = None) -> 
     Args:
         agent_tool: Agent tool name ("opencode" | "qwen" | "dsh").
         config_dir: Config worktree directory, when known.
+        env: Launch environment consulted for the ``OCF_SSH_AGENT_DIR``
+            override; None resolves from the process environment.
     """
     commands = DocumentationGenerator.get_launch_commands(agent_tool)
     typer.echo("\nCommands:")
@@ -2117,6 +2313,19 @@ def _echo_usage_commands(agent_tool: str, config_dir: Optional[Path] = None) -> 
     typer.echo(f"  Reconfigure: {commands['reconfigure']}")
     typer.echo(f"  Debug:       {commands['debug']}")
     typer.echo(f"  Shell:       {commands['shell']}")
+    agent_cmds = ssh_agent_start_commands(host_ssh_agent_socket(env))
+    typer.echo(f"  SSH agent:   {agent_cmds[0]}")
+    for line in agent_cmds[1:]:
+        typer.echo(f"               {line}")
+    typer.echo(
+        "               (idempotent: reuses a live agent, replaces a "
+        "stale socket; start any time — a running sandbox picks it up "
+        "without a restart; line 3 loads keys, prompting once per "
+        "agent — shell profiles want lines 1-2 only)"
+    )
+    typer.echo(
+        f"  Stop agent:  SSH_AUTH_SOCK={host_ssh_agent_socket(env)} ssh-agent -k"
+    )
     if config_dir is not None and uncommitted_changes(config_dir):
         typer.secho(
             f"\nNote: uncommitted changes in {config_dir.name}/ — commit them "
@@ -2345,7 +2554,7 @@ def reconfigure(
     else:
         typer.echo(f"Image kept: {image_id}")
     typer.echo("Run 'ocframework launch' to start a session.")
-    _echo_usage_commands(spec.name, config_dir)
+    _echo_usage_commands(spec.name, config_dir, env=final_env)
 
 
 if __name__ == "__main__":

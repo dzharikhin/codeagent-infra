@@ -3,13 +3,21 @@
 import json
 import os
 import re
+import socket
+import stat
 import subprocess
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Mapping, Optional, Tuple
 
 from dotenv import dotenv_values
 
+from opencode_framework.config import get_local_home
+from opencode_framework.generators.templates import SSH_AGENT_SOCKET_NAME
 from opencode_framework.git_ops import get_repo_root, is_inside_git_tree
+
+# Upper bound for the agent socket liveness probe; a stale socket fails
+# fast with ECONNREFUSED, the timeout only guards a wedged agent.
+_SSH_AGENT_PROBE_TIMEOUT = 2.0
 
 
 class EnvError(Exception):
@@ -417,6 +425,12 @@ def build_docker_env(
     Users targeting a non-default daemon must select it via a docker
     context (``--docker-context`` / ``docker context use``).
 
+    ``SSH_AUTH_SOCK`` is removed as well: the host agent socket reaches
+    the container only through the launch-time bind mount plus the
+    managed ``--env SSH_AUTH_SOCK`` entry pointing at the mounted path,
+    never as the raw host path. The compose/devcontainer subprocesses
+    have no business talking to the host agent.
+
     Args:
         base_env: Environment variables from the config directory's .env
         docker_context: Docker context to use (e.g., "rootless")
@@ -428,7 +442,151 @@ def build_docker_env(
     result.update(base_env)
     result["DOCKER_CONTEXT"] = docker_context
     result.pop("DOCKER_HOST", None)
+    result.pop("SSH_AUTH_SOCK", None)
     return result
+
+
+def host_ssh_agent_dir(
+    env: Optional[Mapping[str, str]] = None,
+) -> Path:
+    """Return the host directory holding the stable ssh-agent socket.
+
+    The path is fixed per user, which is what lets the mount live as a
+    managed compose line (``${OCF_SSH_AGENT_DIR}``) instead of a
+    per-run ``--volume`` — launch adds nothing to ``docker compose
+    run``. Resolution: the ``OCF_SSH_AGENT_DIR`` value from the launch
+    environment (the ``.env`` key written at init, overridable via the
+    env layer), else the default ``~/.ocframework/ssh-agent``.
+
+    Args:
+        env: Optional launch environment (``.env`` / ``-e`` / global).
+
+    Returns:
+        Absolute host directory path.
+    """
+    override = ""
+    if env is not None:
+        override = str(env.get("OCF_SSH_AGENT_DIR", "")).strip()
+    if override:
+        return Path(override)
+    return get_local_home() / ".ocframework" / "ssh-agent"
+
+
+def host_ssh_agent_socket(env: Optional[Mapping[str, str]] = None) -> Path:
+    """Return the stable host ssh-agent socket path.
+
+    The socket file name is fixed (``ssh-auth.sock``) inside
+    ``host_ssh_agent_dir``; agents started via
+    ``ssh-agent -a <this path>`` become available to a running sandbox
+    without a restart.
+
+    Args:
+        env: Optional launch environment (see ``host_ssh_agent_dir``).
+
+    Returns:
+        Absolute host socket path.
+    """
+    return host_ssh_agent_dir(env) / SSH_AGENT_SOCKET_NAME
+
+
+def ssh_agent_start_commands(socket_path: Path) -> List[str]:
+    """Build the idempotent ssh-agent start script printed to users.
+
+    Three lines (POSIX, bash/zsh safe):
+
+    1. export the stable socket path
+    2. reuse a live agent; only when ``ssh-add -l`` cannot connect
+       (exit code 2 — no socket or a stale one) remove the socket
+       file and start a fresh agent — the ``eval`` also exports
+       ``SSH_AGENT_PID`` (exit codes 0/1 mean an agent is listening,
+       even an empty one, so a second start never collides with the
+       existing socket)
+    3. load keys — the only interactive step (passphrase prompt once
+       per agent)
+
+    Shell profiles want lines 1-2 only: the agent is ensured in every
+    new shell without prompting.
+
+    Args:
+        socket_path: Stable host ssh-agent socket path.
+
+    Returns:
+        The three script lines.
+    """
+    return [
+        f"export SSH_AUTH_SOCK={socket_path}",
+        "ssh-add -l >/dev/null 2>&1; [ $? -eq 2 ] && "
+        'eval "$(rm -f "$SSH_AUTH_SOCK"; ssh-agent -a "$SSH_AUTH_SOCK")"',
+        "ssh-add",
+    ]
+
+
+def is_live_ssh_agent_socket(path: Path) -> bool:
+    """Report whether ``path`` is a Unix socket accepting connections.
+
+    Validates end to end: the path must exist, be a socket
+    (``S_ISSOCK``) and accept a connection (a stale socket file left by
+    a crashed agent fails with ECONNREFUSED). The probe socket is
+    closed before returning.
+
+    Args:
+        path: Candidate socket path.
+
+    Returns:
+        True when a live agent can be reached at ``path``.
+    """
+    try:
+        sock_stat = path.stat()
+    except OSError:
+        return False
+    if not stat.S_ISSOCK(sock_stat.st_mode):
+        return False
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    probe.settimeout(_SSH_AGENT_PROBE_TIMEOUT)
+    try:
+        probe.connect(str(path))
+    except OSError:
+        return False
+    finally:
+        probe.close()
+    return True
+
+
+def prepare_ssh_agent_dir(agent_dir: Path) -> bool:
+    """Create the framework-owned agent directory and clear stale sockets.
+
+    Creates ``agent_dir`` with mode ``0700`` (parents included) so
+    ``ssh-agent -a <dir>/ssh-auth.sock`` has a home. A leftover socket
+    file that no longer accepts connections (agent killed, not
+    unlinked) is removed so the next ``ssh-agent -a`` does not fail
+    with ``Address already in use``; live sockets and non-socket files
+    are never touched.
+
+    Args:
+        agent_dir: Framework-owned host directory.
+
+    Returns:
+        True when the directory exists and is usable, False when it
+        could not be created (caller: fail-open, no mount).
+    """
+    try:
+        agent_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    except OSError:
+        return False
+    socket_path = agent_dir / SSH_AGENT_SOCKET_NAME
+    try:
+        sock_stat = socket_path.lstat()
+    except OSError:
+        return True
+    if not stat.S_ISSOCK(sock_stat.st_mode):
+        return True
+    if is_live_ssh_agent_socket(socket_path):
+        return True
+    try:
+        socket_path.unlink()
+    except OSError:
+        pass
+    return True
 
 
 def detect_daemon_rootless(subprocess_env: Dict[str, str]) -> Optional[bool]:

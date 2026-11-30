@@ -29,6 +29,7 @@ class WizardResult:
     create_global_config: bool = False
     port_mappings: List[str] = field(default_factory=list)
     java_build_tools: List[str] = field(default_factory=list)
+    ssh_files: List[str] = field(default_factory=list)
     agent_tool: str = DEFAULT_TOOL
 
 
@@ -109,7 +110,7 @@ def run_wizard(repo_root: Path, agent_tool: str) -> WizardResult:
         type=str,
     )
 
-    optional_features, java_build_tools = prompt_feature_changes([], None)
+    optional_features, java_build_tools, ssh_files = prompt_feature_changes([], None)
 
     port_mappings = prompt_port_mappings()
 
@@ -126,5 +127,6 @@ def run_wizard(repo_root: Path, agent_tool: str) -> WizardResult:
         create_global_config=create_global_config,
         port_mappings=port_mappings,
         java_build_tools=java_build_tools,
+        ssh_files=ssh_files,
         agent_tool=spec.name,
     )

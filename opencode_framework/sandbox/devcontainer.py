@@ -35,12 +35,6 @@ class DevcontainerGenerator(FileGenerator):
         "fuse3,uidmap,slirp4netns,passt,nftables"
     )
 
-    # The ssh feature's devcontainer footprint: openssh-client merged
-    # into the base apt-packages feature (docker/PODMAN_PACKAGES
-    # pattern). The package guarantees the ssh binary in the image and
-    # doubles as the detection marker in detect().
-    SSH_APT_PACKAGE = "openssh-client"
-
     # Dockerfile slot rendered when the podman feature is enabled.
     # Everything podman needs besides these lines is either a package
     # (PODMAN_PACKAGES above) or auto-detected at runtime (verified with
@@ -440,19 +434,16 @@ class DevcontainerGenerator(FileGenerator):
     def _add_one_feature(features: dict, key: str) -> None:
         """Add a single optional feature by its key.
 
-        The docker and ssh features have no devcontainer feature URL of
-        their own; their apt packages are merged into the base
-        apt-packages feature (preserving the packages already listed,
-        e.g. ripgrep).
+        The docker feature has no devcontainer feature URL of its own;
+        its apt packages are merged into the base apt-packages feature
+        (preserving the packages already listed, e.g. ripgrep). The
+        ssh feature has no devcontainer footprint at all: the ssh
+        binary comes from the base image's common-utils feature and
+        the feature's state lives in the compose per-file mounts.
         """
         if key == "docker":
             DevcontainerGenerator._merge_apt_packages(
                 features, DevcontainerGenerator.PODMAN_PACKAGES.split(",")
-            )
-            return
-        if key == "ssh":
-            DevcontainerGenerator._merge_apt_packages(
-                features, [DevcontainerGenerator.SSH_APT_PACKAGE]
             )
             return
         url = DevcontainerGenerator.FEATURE_URL_MAP.get(key)
@@ -463,17 +454,14 @@ class DevcontainerGenerator(FileGenerator):
     def _remove_one_feature(features: dict, key: str) -> None:
         """Remove a single optional feature by its key.
 
-        The docker and ssh features filter their apt packages out of the
-        base apt-packages feature, keeping unrelated packages (ripgrep).
+        The docker feature filters its apt packages out of the base
+        apt-packages feature, keeping unrelated packages (ripgrep).
+        The ssh feature is a no-op here (no devcontainer footprint;
+        its state lives in the compose per-file mounts).
         """
         if key == "docker":
             DevcontainerGenerator._filter_apt_packages(
                 features, DevcontainerGenerator.PODMAN_PACKAGES.split(",")
-            )
-            return
-        if key == "ssh":
-            DevcontainerGenerator._filter_apt_packages(
-                features, [DevcontainerGenerator.SSH_APT_PACKAGE]
             )
             return
         url = DevcontainerGenerator.FEATURE_URL_MAP.get(key)
@@ -556,10 +544,9 @@ class DevcontainerGenerator(FileGenerator):
         has_docker = cls.LEGACY_DIND_FEATURE_URL in features or ("podman" in packages)
         if has_docker and "docker" not in detected:
             detected.append("docker")
-        # The ssh feature's footprint is its apt package in the base
-        # apt-packages entry (merged by _add_one_feature).
-        if cls.SSH_APT_PACKAGE in packages and "ssh" not in detected:
-            detected.append("ssh")
+        # The ssh feature has no devcontainer footprint (the ssh binary
+        # comes from common-utils); its state is detected from the
+        # compose per-file mounts by update_features, not here.
         return detected
 
     @classmethod

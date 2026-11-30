@@ -6,16 +6,22 @@ from typing import List
 
 import pytest
 
+from opencode_framework.generators.templates import SSH_AGENT_SOCK_TARGET
 from opencode_framework.sandbox.runtime import (
     apply_combined_interpolation,
     build_docker_env,
     detect_daemon_rootless,
     get_image_id_path,
+    host_ssh_agent_dir,
+    host_ssh_agent_socket,
+    is_live_ssh_agent_socket,
     load_env_with_overrides,
     load_image_id,
     parse_cli_env_vars,
+    prepare_ssh_agent_dir,
     remove_image_id,
     save_image_id,
+    ssh_agent_start_commands,
     validate_runtime_context,
 )
 
@@ -585,6 +591,145 @@ class TestBuildDockerEnv:
         assert "DOCKER_HOST" not in result
         assert result["DOCKER_CONTEXT"] == "rootless"
 
+    def test_shell_ssh_auth_sock_removed(self, monkeypatch):
+        """The host agent socket path never reaches compose/devcontainer
+        subprocesses; the container gets it via the launch-time bind
+        mount and managed --env entry instead."""
+        monkeypatch.setenv("SSH_AUTH_SOCK", "/tmp/ssh-abc/agent.1")
+        result = build_docker_env({}, "rootless")
+        assert "SSH_AUTH_SOCK" not in result
+
+    def test_ssh_auth_sock_from_base_env_removed(self, monkeypatch):
+        monkeypatch.delenv("SSH_AUTH_SOCK", raising=False)
+        result = build_docker_env({"SSH_AUTH_SOCK": "/host/agent.sock"}, "rootless")
+        assert "SSH_AUTH_SOCK" not in result
+
+
+class TestHostSshAgentDir:
+    """Tests for the fixed ssh-agent socket directory resolution."""
+
+    def test_env_override_wins(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        assert (
+            host_ssh_agent_dir({"OCF_SSH_AGENT_DIR": str(tmp_path / "custom")})
+            == tmp_path / "custom"
+        )
+
+    def test_default_is_fixed_home_path(self, tmp_path, monkeypatch):
+        """The default ignores XDG_RUNTIME_DIR and is the same in every
+        shell — that is what makes the mount a static compose line."""
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        assert host_ssh_agent_dir() == tmp_path / "home" / ".ocframework" / "ssh-agent"
+        assert host_ssh_agent_dir(None) == (
+            tmp_path / "home" / ".ocframework" / "ssh-agent"
+        )
+
+    def test_default_honors_local_home(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+        monkeypatch.setattr(
+            "opencode_framework.sandbox.runtime.get_local_home",
+            lambda: tmp_path / "sudoer",
+        )
+        assert host_ssh_agent_dir() == (
+            tmp_path / "sudoer" / ".ocframework" / "ssh-agent"
+        )
+
+    def test_socket_name_fixed(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(
+            "opencode_framework.sandbox.runtime.get_local_home", lambda: tmp_path
+        )
+        assert host_ssh_agent_socket() == (
+            tmp_path / ".ocframework" / "ssh-agent" / "ssh-auth.sock"
+        )
+        assert SSH_AGENT_SOCK_TARGET == "/run/host-services/ssh-auth.sock"
+
+
+class TestSshAgentSocketProbe:
+    """Tests for is_live_ssh_agent_socket and prepare_ssh_agent_dir."""
+
+    def test_unset_missing_path_not_live(self, tmp_path):
+        assert not is_live_ssh_agent_socket(tmp_path / "gone")
+
+    def test_regular_file_not_live(self, tmp_path):
+        regular = tmp_path / "not-a-sock"
+        regular.write_text("x")
+        assert not is_live_ssh_agent_socket(regular)
+
+    def test_stale_socket_not_live(self, tmp_path):
+        """A socket file left behind by a dead agent fails the connect
+        probe with ECONNREFUSED."""
+        import socket as socket_mod
+
+        stale = tmp_path / "agent.sock"
+        dead = socket_mod.socket(socket_mod.AF_UNIX)
+        dead.bind(str(stale))
+        dead.close()
+        assert not is_live_ssh_agent_socket(stale)
+
+    def test_live_socket_is_live(self, tmp_path):
+        import socket as socket_mod
+
+        live_path = tmp_path / "agent.sock"
+        server = socket_mod.socket(socket_mod.AF_UNIX)
+        server.bind(str(live_path))
+        server.listen(1)
+        try:
+            assert is_live_ssh_agent_socket(live_path)
+        finally:
+            server.close()
+
+    def test_prepare_creates_dir_with_private_mode(self, tmp_path):
+        agent_dir = tmp_path / "run" / "ocframework"
+        assert prepare_ssh_agent_dir(agent_dir) is True
+        assert agent_dir.is_dir()
+        assert (agent_dir.stat().st_mode & 0o777) == 0o700
+
+    def test_prepare_unlinks_stale_socket(self, tmp_path):
+        """A dead socket file is removed so `ssh-agent -a` can bind."""
+        import socket as socket_mod
+
+        agent_dir = tmp_path / "ocframework"
+        agent_dir.mkdir()
+        stale = agent_dir / "ssh-auth.sock"
+        dead = socket_mod.socket(socket_mod.AF_UNIX)
+        dead.bind(str(stale))
+        dead.close()
+        assert prepare_ssh_agent_dir(agent_dir) is True
+        assert not stale.exists()
+
+    def test_prepare_keeps_live_socket(self, tmp_path):
+        import socket as socket_mod
+
+        agent_dir = tmp_path / "ocframework"
+        agent_dir.mkdir()
+        live_path = agent_dir / "ssh-auth.sock"
+        server = socket_mod.socket(socket_mod.AF_UNIX)
+        server.bind(str(live_path))
+        server.listen(1)
+        try:
+            assert prepare_ssh_agent_dir(agent_dir) is True
+            assert live_path.exists()
+        finally:
+            server.close()
+
+    def test_prepare_keeps_regular_file(self, tmp_path):
+        agent_dir = tmp_path / "ocframework"
+        agent_dir.mkdir()
+        (agent_dir / "ssh-auth.sock").write_text("junk")
+        assert prepare_ssh_agent_dir(agent_dir) is True
+        assert (agent_dir / "ssh-auth.sock").read_text() == "junk"
+
+    def test_prepare_uncreatable_returns_false(self, tmp_path, monkeypatch):
+        """Fail-open: an unwritable parent yields False (no mount)."""
+
+        def refused(self, mode=0o777, parents=False, exist_ok=False):
+            raise PermissionError(13, "denied")
+
+        monkeypatch.setattr(Path, "mkdir", refused)
+        assert prepare_ssh_agent_dir(tmp_path / "nope" / "ocframework") is False
+
 
 class TestIntegrationScenarios:
     """Integration tests for real-world scenarios."""
@@ -939,3 +1084,29 @@ class TestDetectDaemonRootless:
         self._patch(monkeypatch, stdout='["rootless"]')
         assert detect_daemon_rootless({"DOCKER_CONTEXT": "  "}) is True
         assert "--context" not in self.last_cmd
+
+
+class TestSshAgentStartCommands:
+    """Tests for the idempotent ssh-agent start script builder."""
+
+    def test_three_lines_with_resolved_path(self, tmp_path):
+        socket_path = tmp_path / ".ocframework" / "ssh-agent" / "ssh-auth.sock"
+        lines = ssh_agent_start_commands(socket_path)
+        assert lines == [
+            f"export SSH_AUTH_SOCK={socket_path}",
+            "ssh-add -l >/dev/null 2>&1; [ $? -eq 2 ] && "
+            'eval "$(rm -f "$SSH_AUTH_SOCK"; ssh-agent -a "$SSH_AUTH_SOCK")"',
+            "ssh-add",
+        ]
+
+    def test_reuse_branch_is_shell_safe(self, tmp_path):
+        """The reuse-or-replace line is POSIX-safe: the liveness check
+        keys on the documented exit code 2 and quotes every expansion."""
+        lines = ssh_agent_start_commands(tmp_path / "agent.sock")
+        reuse = lines[1]
+        assert "ssh-add -l >/dev/null 2>&1" in reuse
+        assert "[ $? -eq 2 ]" in reuse
+        assert 'rm -f "$SSH_AUTH_SOCK"' in reuse
+        assert 'ssh-agent -a "$SSH_AUTH_SOCK"' in reuse
+        # No tilde or unquoted variable that would break in sh -c
+        assert "~" not in lines[0]

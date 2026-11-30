@@ -2716,6 +2716,59 @@ class TestUsageCommandsHint:
         assert "Launch:" in out
         assert "uncommitted changes" not in out
 
+    def test_ssh_agent_command_printed(self, tmp_path, monkeypatch, capsys):
+        """The configuration result always shows the stable-path
+        ssh-agent start command (launch env override honored)."""
+        app_module = self._app_module()
+
+        app_module._echo_usage_commands(
+            "opencode", env={"OCF_SSH_AGENT_DIR": str(tmp_path / "custom")}
+        )
+
+        out = capsys.readouterr().out
+        assert "SSH agent:" in out
+        socket_path = tmp_path / "custom" / "ssh-auth.sock"
+        # Idempotent script: export, reuse-or-replace, load keys.
+        assert f"export SSH_AUTH_SOCK={socket_path}" in out
+        assert "ssh-add -l >/dev/null 2>&1; [ $? -eq 2 ]" in out
+        assert 'eval "$(rm -f "$SSH_AUTH_SOCK"; ssh-agent -a "$SSH_AUTH_SOCK")"' in out
+        assert "\n               ssh-add" in out
+        assert "without a restart" in out
+        # Stop hint
+        assert f"Stop agent:  SSH_AUTH_SOCK={socket_path} ssh-agent -k" in out
+
+    def test_ssh_agent_command_defaults_to_fixed_home_path(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        """Without the .env key the script names the fixed default
+        path (~/.ocframework/ssh-agent)."""
+        app_module = self._app_module()
+        monkeypatch.setattr(
+            "opencode_framework.sandbox.runtime.get_local_home",
+            lambda: tmp_path,
+        )
+
+        app_module._echo_usage_commands("opencode")
+
+        out = capsys.readouterr().out
+        assert (
+            f"export SSH_AUTH_SOCK="
+            f"{tmp_path / '.ocframework' / 'ssh-agent' / 'ssh-auth.sock'}" in out
+        )
+
+    def test_ssh_agent_command_uses_launch_env_override(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        app_module = self._app_module()
+        monkeypatch.setenv("OCF_SSH_AGENT_DIR", str(tmp_path / "process"))
+
+        app_module._echo_usage_commands(
+            "opencode", env={"OCF_SSH_AGENT_DIR": str(tmp_path / "launch")}
+        )
+
+        out = capsys.readouterr().out
+        assert f"export SSH_AUTH_SOCK={tmp_path / 'launch' / 'ssh-auth.sock'}" in out
+
 
 class _FakeProcess:
     """Minimal subprocess.Popen stand-in for devcontainer commands."""
@@ -3495,3 +3548,334 @@ class TestLaunchCapsModeValidation:
 
         assert result.exit_code == 0
         assert "does not match the Docker daemon mode" not in result.output
+
+
+class TestLaunchSshMounts:
+    """launch: ssh-feature validation and host agent forwarding.
+
+    The legacy whole-directory ~/.ssh mount and missing allowlisted
+    files are hard errors; the stable agent socket directory is mounted
+    unconditionally with a managed SSH_AUTH_SOCK env entry; a missing
+    agent is fail-open with start instructions.
+    """
+
+    def _setup_repo(self, tmp_path: Path, compose_text: str) -> Path:
+        opencode = tmp_path / ".opencode"
+        opencode.mkdir()
+        (opencode / "docker-compose.yaml").write_text(compose_text)
+        (opencode / ".env").write_text("REMOTE_USER=root\nOCF_AGENT_TOOL=opencode\n")
+        return opencode
+
+    def _patch_launch(
+        self,
+        monkeypatch,
+        tmp_path: Path,
+        final_env=None,
+        captured=None,
+        agent_live=True,
+        dir_ready=True,
+    ):
+        import importlib
+
+        app_module = importlib.import_module("opencode_framework.cli.app")
+        agent_dir = tmp_path / "agentdir"
+
+        def mock_run(cmd, *args, **kw):
+            if captured is not None:
+                captured.append(list(cmd))
+            result = type("R", (), {"returncode": 1, "stdout": "", "stderr": ""})()
+            if cmd[:2] == ["docker", "compose"]:
+                result.returncode = 0
+            return result
+
+        monkeypatch.setattr(
+            app_module,
+            "validate_runtime_context",
+            lambda cwd, config_dirname, repo_root=None: (True, ""),
+        )
+        monkeypatch.setattr(app_module, "get_repo_root", lambda cwd: tmp_path.resolve())
+        monkeypatch.setattr(
+            app_module, "load_env_with_overrides", lambda **kw: dict(final_env or {})
+        )
+        monkeypatch.setattr(app_module, "build_docker_env", lambda env, ctx: {})
+        monkeypatch.setattr(app_module, "load_image_id", lambda d: "sha256:cached")
+        monkeypatch.setattr(
+            app_module, "_inspect_image_id", lambda ref, env: "sha256:cached"
+        )
+        monkeypatch.setattr(app_module, "save_image_id", lambda *a, **kw: None)
+        monkeypatch.setattr(app_module.subprocess, "run", mock_run)
+        monkeypatch.setattr(
+            app_module, "host_ssh_agent_dir", lambda env=None: agent_dir
+        )
+        monkeypatch.setattr(
+            app_module,
+            "host_ssh_agent_socket",
+            lambda env=None: agent_dir / "ssh-auth.sock",
+        )
+        monkeypatch.setattr(
+            app_module,
+            "prepare_ssh_agent_dir",
+            lambda agent_dir: dir_ready,
+        )
+        monkeypatch.setattr(
+            app_module,
+            "is_live_ssh_agent_socket",
+            lambda path: agent_live,
+        )
+        monkeypatch.chdir(tmp_path)
+        return app_module, agent_dir
+
+    def _final_env(self, tmp_path: Path, ssh_home: Path = None) -> dict:
+        env = {
+            "REMOTE_USER": "root",
+            "OCF_LOCAL_REPO_ROOT": str(tmp_path),
+            "OCF_SSH_AGENT_DIR": str(tmp_path / "agentdir"),
+        }
+        if ssh_home is not None:
+            env["OCF_SSH_DIR_PATH"] = str(ssh_home)
+        return env
+
+    _AGENT_FOOTPRINT = (
+        "    environment:\n"
+        "      - SSH_AUTH_SOCK=/run/host-services/ssh-auth.sock\n"
+        "    volumes:\n"
+        "      - ${OCF_SSH_AGENT_DIR}:/run/host-services:ro\n"
+    )
+
+    def test_legacy_ssh_dir_mount_is_hard_error(self, tmp_path: Path, monkeypatch):
+        compose = (
+            "services:\n"
+            "  opencode:\n"
+            "    container_name: ocf_repo\n"
+            "    volumes:\n"
+            "      - ${OCF_SSH_DIR_PATH}:/home/${REMOTE_USER}/.ssh:ro\n"
+        )
+        self._setup_repo(tmp_path, compose)
+        captured: list = []
+        app_module, _ = self._patch_launch(
+            monkeypatch,
+            tmp_path,
+            final_env=self._final_env(tmp_path),
+            captured=captured,
+        )
+
+        from typer.testing import CliRunner
+
+        result = CliRunner().invoke(app_module.app, ["launch"])
+
+        assert result.exit_code == 1
+        assert "legacy" in result.output
+        assert "reconfigure" in result.output
+        assert [cmd for cmd in captured if cmd[:2] == ["docker", "compose"]] == []
+
+    def test_missing_ssh_file_is_hard_error(self, tmp_path: Path, monkeypatch):
+        compose = (
+            "services:\n"
+            "  opencode:\n"
+            "    container_name: ocf_repo\n"
+            "    volumes:\n"
+            "      - ${OCF_SSH_DIR_PATH}/config:/home/${REMOTE_USER}/.ssh/config:ro\n"
+        )
+        self._setup_repo(tmp_path, compose)
+        ssh_home = tmp_path / "home" / ".ssh"
+        ssh_home.mkdir(parents=True)  # dir exists, config does not
+        captured: list = []
+        app_module, _ = self._patch_launch(
+            monkeypatch,
+            tmp_path,
+            final_env=self._final_env(tmp_path, ssh_home),
+            captured=captured,
+        )
+
+        from typer.testing import CliRunner
+
+        result = CliRunner().invoke(app_module.app, ["launch"])
+
+        assert result.exit_code == 1
+        assert "missing on the host: config" in result.output
+        assert [cmd for cmd in captured if cmd[:2] == ["docker", "compose"]] == []
+
+    def test_ssh_files_and_agent_socket_forwarded(self, tmp_path: Path, monkeypatch):
+        compose = (
+            "services:\n"
+            "  opencode:\n"
+            "    container_name: ocf_repo\n"
+            "    volumes:\n"
+            "      - ${OCF_SSH_DIR_PATH}/config:/home/${REMOTE_USER}/.ssh/config:ro\n"
+            "      - ${OCF_SSH_AGENT_DIR}:/run/host-services:ro\n"
+            "    environment:\n"
+            "      - SSH_AUTH_SOCK=/run/host-services/ssh-auth.sock\n"
+        )
+        self._setup_repo(tmp_path, compose)
+        ssh_home = tmp_path / "home" / ".ssh"
+        ssh_home.mkdir(parents=True)
+        (ssh_home / "config").write_text("Host *\n")
+        captured: list = []
+        app_module, _ = self._patch_launch(
+            monkeypatch,
+            tmp_path,
+            final_env=self._final_env(tmp_path, ssh_home),
+            captured=captured,
+            agent_live=True,
+        )
+
+        from typer.testing import CliRunner
+
+        result = CliRunner().invoke(app_module.app, ["launch"])
+
+        assert result.exit_code == 0
+        assert "SSH: ~/.ssh mounted read-only (1 file(s)); agent forwarded" in (
+            result.output
+        )
+        # The agent mount is a static compose line: launch adds no
+        # per-run --volume/--env for it.
+        flat = [item for cmd in captured for item in cmd]
+        assert "--volume" not in flat
+        assert "SSH_AUTH_SOCK" not in flat
+
+    def test_no_agent_fail_open_with_start_instructions(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """No live agent is fail-open: the static mount stays, and the
+        warning names the stable socket path with the start command."""
+        compose = (
+            "services:\n"
+            "  opencode:\n"
+            "    container_name: ocf_repo\n"
+            f"{self._AGENT_FOOTPRINT}"
+        )
+        self._setup_repo(tmp_path, compose)
+        captured: list = []
+        app_module, agent_dir = self._patch_launch(
+            monkeypatch,
+            tmp_path,
+            final_env=self._final_env(tmp_path),
+            captured=captured,
+            agent_live=False,
+        )
+
+        from typer.testing import CliRunner
+
+        result = CliRunner().invoke(app_module.app, ["launch"])
+
+        assert result.exit_code == 0
+        assert "SSH:" not in result.output
+        assert f"no ssh-agent is listening at {agent_dir}/ssh-auth.sock" in (
+            result.output
+        )
+        # The idempotent start script (export, reuse-or-replace, keys).
+        assert f"export SSH_AUTH_SOCK={agent_dir}/ssh-auth.sock" in result.output
+        assert "ssh-add -l >/dev/null 2>&1; [ $? -eq 2 ]" in result.output
+        assert 'eval "$(rm -f "$SSH_AUTH_SOCK"; ssh-agent -a "$SSH_AUTH_SOCK")"' in (
+            result.output
+        )
+        flat = [item for cmd in captured for item in cmd]
+        assert "--volume" not in flat
+        assert "SSH_AUTH_SOCK" not in flat
+
+    def test_dir_preparation_failure_is_fail_open(self, tmp_path: Path, monkeypatch):
+        compose = (
+            "services:\n"
+            "  opencode:\n"
+            "    container_name: ocf_repo\n"
+            f"{self._AGENT_FOOTPRINT}"
+        )
+        self._setup_repo(tmp_path, compose)
+        captured: list = []
+        app_module, _ = self._patch_launch(
+            monkeypatch,
+            tmp_path,
+            final_env=self._final_env(tmp_path),
+            captured=captured,
+            agent_live=True,
+            dir_ready=False,
+        )
+
+        from typer.testing import CliRunner
+
+        result = CliRunner().invoke(app_module.app, ["launch"])
+
+        assert result.exit_code == 0
+        assert "could not create the ssh-agent socket directory" in result.output
+        assert "agent forwarded" not in result.output
+
+    def test_missing_footprint_notes_reconfigure(self, tmp_path: Path, monkeypatch):
+        """A harness without the managed agent lines (pre-change) runs,
+        with a fail-open note; no agent forwarding is claimed."""
+        compose = "services:\n  opencode:\n    container_name: ocf_repo\n"
+        self._setup_repo(tmp_path, compose)
+        app_module, _ = self._patch_launch(
+            monkeypatch,
+            tmp_path,
+            final_env=self._final_env(tmp_path),
+            agent_live=True,
+        )
+
+        from typer.testing import CliRunner
+
+        result = CliRunner().invoke(app_module.app, ["launch"])
+
+        assert result.exit_code == 0
+        assert "lacks the ssh-agent socket mount" in result.output
+        assert "ocframework reconfigure" in result.output
+        assert "agent forwarded" not in result.output
+
+    def test_agent_mount_without_env_key_is_hard_error(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """The mount line interpolates ${OCF_SSH_AGENT_DIR}: an empty
+        value would break every compose invocation — hard error."""
+        compose = (
+            "services:\n"
+            "  opencode:\n"
+            "    container_name: ocf_repo\n"
+            f"{self._AGENT_FOOTPRINT}"
+        )
+        self._setup_repo(tmp_path, compose)
+        env = self._final_env(tmp_path)
+        env.pop("OCF_SSH_AGENT_DIR")
+        captured: list = []
+        app_module, _ = self._patch_launch(
+            monkeypatch,
+            tmp_path,
+            final_env=env,
+            captured=captured,
+        )
+
+        from typer.testing import CliRunner
+
+        result = CliRunner().invoke(app_module.app, ["launch"])
+
+        assert result.exit_code == 1
+        assert "OCF_SSH_AGENT_DIR is not set" in result.output
+        assert [cmd for cmd in captured if cmd[:2] == ["docker", "compose"]] == []
+
+    def test_files_without_agent_summary(self, tmp_path: Path, monkeypatch):
+        compose = (
+            "services:\n"
+            "  opencode:\n"
+            "    container_name: ocf_repo\n"
+            "    volumes:\n"
+            "      - ${OCF_SSH_DIR_PATH}/config:/home/${REMOTE_USER}/.ssh/config:ro\n"
+            "      - ${OCF_SSH_AGENT_DIR}:/run/host-services:ro\n"
+            "    environment:\n"
+            "      - SSH_AUTH_SOCK=/run/host-services/ssh-auth.sock\n"
+        )
+        self._setup_repo(tmp_path, compose)
+        ssh_home = tmp_path / "home" / ".ssh"
+        ssh_home.mkdir(parents=True)
+        (ssh_home / "config").write_text("")
+        app_module, _ = self._patch_launch(
+            monkeypatch,
+            tmp_path,
+            final_env=self._final_env(tmp_path, ssh_home),
+            agent_live=False,
+        )
+
+        from typer.testing import CliRunner
+
+        result = CliRunner().invoke(app_module.app, ["launch"])
+
+        assert result.exit_code == 0
+        assert "SSH: ~/.ssh mounted read-only (1 file(s))" in result.output
+        assert "agent forwarded" not in result.output

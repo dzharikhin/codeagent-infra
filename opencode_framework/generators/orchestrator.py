@@ -55,6 +55,7 @@ class GenerationOrchestrator:
             global_settings=discover_global_settings(),
             port_mappings=wizard_result.port_mappings,
             java_build_tools=wizard_result.java_build_tools,
+            ssh_files=wizard_result.ssh_files,
             agent_tool=wizard_result.agent_tool,
             podman_caps=podman_caps,
         )

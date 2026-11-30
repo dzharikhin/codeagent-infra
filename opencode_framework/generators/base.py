@@ -20,6 +20,7 @@ class GenerationContext:
     global_settings: GlobalSettings
     port_mappings: List[str] = field(default_factory=list)
     java_build_tools: List[str] = field(default_factory=list)
+    ssh_files: List[str] = field(default_factory=list)
     agent_tool: str = DEFAULT_TOOL
     podman_caps: bool = False
 

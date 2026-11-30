@@ -16,9 +16,12 @@ from opencode_framework.generators.templates import (
     GITCONFIG_MOUNT_LINE,
     M2_SETTINGS_MOUNT_LINE,
     NPMRC_MOUNT_LINE,
+    SSH_AGENT_MOUNT_LINE,
+    SSH_AGENT_SOCK_ENV_LINE,
     SSH_MOUNT_LINE,
     TemplateHandler,
     managed_entrypoint,
+    ssh_file_mount_line,
 )
 from opencode_framework.sandbox.compose import ComposeGenerator
 from opencode_framework.sandbox.devcontainer import DevcontainerGenerator
@@ -1258,27 +1261,46 @@ class TestHostDotfileMirrorRendering:
         content = TemplateHandler.render_compose_template("repo")
         assert GITCONFIG_MOUNT_LINE in content
 
-    def test_ssh_mount_with_feature_and_host_dir(self, monkeypatch):
+    def test_ssh_file_mounts_with_feature_host_dir_and_list(self, monkeypatch):
         monkeypatch.setattr(
             "opencode_framework.generators.templates.host_ssh_dir_path",
             lambda enabled: "/home/alice/.ssh" if enabled else "",
         )
-        content = TemplateHandler.render_compose_template("repo", ["ssh"])
-        assert SSH_MOUNT_LINE in content
-        assert "      - ${OCF_SSH_DIR_PATH}:/home/${REMOTE_USER}/.ssh:ro" in content
+        content = TemplateHandler.render_compose_template(
+            "repo", ["ssh"], ssh_files=["config", "known_hosts"]
+        )
+        assert (
+            "      - ${OCF_SSH_DIR_PATH}/config:"
+            "/home/${REMOTE_USER}/.ssh/config:ro" in content
+        )
+        assert (
+            "      - ${OCF_SSH_DIR_PATH}/known_hosts:"
+            "/home/${REMOTE_USER}/.ssh/known_hosts:ro" in content
+        )
+        # The legacy whole-directory mount is never rendered anymore.
+        assert SSH_MOUNT_LINE not in content
 
-    def test_ssh_mount_omitted_without_feature_or_host_dir(self, monkeypatch):
+    def test_ssh_file_mounts_omitted_without_list_or_host_dir(self, monkeypatch):
         monkeypatch.setattr(
             "opencode_framework.generators.templates.host_ssh_dir_path",
             lambda enabled: "/home/alice/.ssh" if enabled else "",
         )
         assert SSH_MOUNT_LINE not in TemplateHandler.render_compose_template("repo")
+        # Feature on but no allowlist: no per-file mounts.
+        assert (
+            "      - ${OCF_SSH_DIR_PATH}/config:"
+            not in TemplateHandler.render_compose_template("repo", ["ssh"])
+        )
+        # Allowlist but host ~/.ssh absent: no per-file mounts.
         monkeypatch.setattr(
             "opencode_framework.generators.templates.host_ssh_dir_path",
             lambda enabled: "",
         )
-        assert SSH_MOUNT_LINE not in TemplateHandler.render_compose_template(
-            "repo", ["ssh"]
+        assert (
+            "      - ${OCF_SSH_DIR_PATH}/config:"
+            not in TemplateHandler.render_compose_template(
+                "repo", ["ssh"], ssh_files=["config"]
+            )
         )
 
     def test_maven_adds_m2_settings_mount(self):
@@ -1510,3 +1532,45 @@ class TestHostMirrorConfigHelpers:
         empty.mkdir()
         monkeypatch.setenv("HOME", str(empty))
         assert config.host_ssh_dir_path(True) == ""
+
+
+class TestSshAgentComposeLines:
+    """The ssh-agent forwarding footprint as static compose lines."""
+
+    def test_agent_lines_present_without_features(self):
+        content = TemplateHandler.render_compose_template("repo")
+        assert SSH_AGENT_MOUNT_LINE in content
+        assert SSH_AGENT_SOCK_ENV_LINE in content
+
+    def test_agent_mount_is_last_managed_mount(self, monkeypatch):
+        monkeypatch.setattr(
+            "opencode_framework.generators.templates.host_ssh_dir_path",
+            lambda enabled: "/home/alice/.ssh" if enabled else "",
+        )
+        content = TemplateHandler.render_compose_template(
+            "repo", ["ssh"], ssh_files=["config"]
+        )
+        assert content.index(ssh_file_mount_line("config")) < content.index(
+            SSH_AGENT_MOUNT_LINE
+        )
+
+    def test_env_order_docker_then_agent(self):
+        content = TemplateHandler.render_compose_template("repo", ["docker"])
+        idx_cache = content.index("      - XDG_CACHE_HOME")
+        idx_docker = content.index(DOCKER_HOST_ENV_LINE)
+        idx_agent = content.index(SSH_AGENT_SOCK_ENV_LINE)
+        assert idx_cache < idx_docker < idx_agent
+
+    def test_env_template_renders_ssh_agent_dir(self):
+        content = TemplateHandler.render_env_template(
+            ssh_agent_dir="/home/alice/.ocframework/ssh-agent"
+        )
+        assert "OCF_SSH_AGENT_DIR=/home/alice/.ocframework/ssh-agent" in content
+        content = TemplateHandler.render_env_template()
+        assert "OCF_SSH_AGENT_DIR=\n" in content
+
+    def test_env_template_fully_resolved_with_agent_dir(self):
+        content = TemplateHandler.render_env_template(
+            ssh_agent_dir="/home/alice/.ocframework/ssh-agent"
+        )
+        assert "{{" not in content

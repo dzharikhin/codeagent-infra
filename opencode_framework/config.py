@@ -2,9 +2,10 @@
 
 import os
 import pwd
+import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional, Tuple
 
 
 def get_local_home() -> Path:
@@ -103,6 +104,92 @@ def host_ssh_dir_path(ssh_enabled: bool) -> str:
         return ""
     candidate = get_local_home() / ".ssh"
     return str(candidate) if candidate.is_dir() else ""
+
+
+# Content markers identifying private key material, checked against the
+# first bytes of each file. Covers OpenSSH (new format), PEM/PKCS (RSA,
+# EC, DSA, PKCS#8, encrypted), PuTTY (.ppk) and the legacy encrypted
+# PEM header. Anything matching is never offered as a mount candidate.
+_PRIVATE_KEY_CONTENT_PATTERN = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY( BLOCK)?-----"
+)
+_PRIVATE_KEY_CONTENT_MARKERS = (
+    "PuTTY-User-Key-File",
+    "Proc-Type: 4,ENCRYPTED",
+)
+# Name patterns identifying key-like files even when the content cannot
+# be inspected (fail-closed). ``id_*`` only matches without a ``.pub``
+# suffix — public keys are always mountable. ``identity`` is the legacy
+# SSH1 default key name.
+_PRIVATE_KEY_NAME_SUFFIXES = (".pem", ".ppk", ".key", "_key")
+_PRIVATE_KEY_NAME_PREFIXES = ("id_",)
+_PRIVATE_KEY_NAME_EXACT = ("identity",)
+
+# Read this many leading bytes when sniffing for private key markers.
+_PRIVATE_KEY_SNIFF_LIMIT = 8192
+
+
+def looks_like_private_key(path: Path) -> bool:
+    """Report whether a file under ``~/.ssh`` is private key material.
+
+    Combines a name check with a content sniff of the first
+    ``_PRIVATE_KEY_SNIFF_LIMIT`` bytes. Fails closed: any read error
+    (permissions, I/O) classifies the file as private, so unreadable
+    files are never offered as mount candidates.
+
+    Args:
+        path: Candidate file path.
+
+    Returns:
+        True when the file should be treated as private key material.
+    """
+    name = path.name
+    if not name.endswith(".pub"):
+        if (
+            name.startswith(_PRIVATE_KEY_NAME_PREFIXES)
+            or name.endswith(_PRIVATE_KEY_NAME_SUFFIXES)
+            or name in _PRIVATE_KEY_NAME_EXACT
+        ):
+            return True
+    try:
+        with open(path, "rb") as handle:
+            head = handle.read(_PRIVATE_KEY_SNIFF_LIMIT)
+    except OSError:
+        return True
+    text = head.decode("latin-1", errors="replace")
+    if _PRIVATE_KEY_CONTENT_PATTERN.search(text):
+        return True
+    return any(marker in text for marker in _PRIVATE_KEY_CONTENT_MARKERS)
+
+
+def ssh_dir_candidates() -> Tuple[List[str], List[str]]:
+    """List mountable file candidates under the host ``~/.ssh`` directory.
+
+    Walks ``~/.ssh`` recursively and classifies every regular file as
+    mountable or excluded. Excluded are private key material (see
+    ``_looks_like_private_key``), non-regular files (directories,
+    sockets, FIFOs — e.g. ControlMaster sockets), broken symlinks and
+    paths that cannot be expressed in a compose bind mount (containing
+    ``:``). Paths are returned as ``/``-separated strings relative to
+    ``~/.ssh``, sorted for deterministic output.
+
+    Returns:
+        Tuple of (mountable, excluded) relative path lists.
+    """
+    ssh_dir = get_local_home() / ".ssh"
+    if not ssh_dir.is_dir():
+        return [], []
+    mountable: List[str] = []
+    excluded: List[str] = []
+    for path in sorted(ssh_dir.rglob("*")):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(ssh_dir).as_posix()
+        if ":" in rel or looks_like_private_key(path):
+            excluded.append(rel)
+            continue
+        mountable.append(rel)
+    return mountable, excluded
 
 
 def get_local_config_root() -> Path:

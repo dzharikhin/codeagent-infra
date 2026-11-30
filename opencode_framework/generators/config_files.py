@@ -12,6 +12,7 @@ from opencode_framework.config import (
     host_npmrc_path,
     host_ssh_dir_path,
 )
+from opencode_framework.sandbox.runtime import host_ssh_agent_dir
 
 from .base import FileGenerator, GenerationContext
 from .templates import TemplateHandler
@@ -101,6 +102,7 @@ class ConfigFilesGenerator(FileGenerator):
             java_build_tools=ctx.java_build_tools,
             gitconfig_path=host_gitconfig_path(),
             ssh_dir_path=host_ssh_dir_path("ssh" in (ctx.optional_features or [])),
+            ssh_agent_dir=str(host_ssh_agent_dir()),
         )
 
         env_path = ctx.config_dir / ".env"

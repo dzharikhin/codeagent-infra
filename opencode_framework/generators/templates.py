@@ -26,11 +26,50 @@ M2_SETTINGS_MOUNT_LINE = (
 GITCONFIG_MOUNT_LINE = (
     "      - ${OCF_GITCONFIG_PATH:-/dev/null}:/home/${REMOTE_USER}/.gitconfig:ro"
 )
-# Unlike the file mirrors above, the ssh mirror targets a directory, so
-# a /dev/null fallback would break ssh inside the container; the line is
-# only emitted (fresh render and reconciler alike) when the ssh feature
-# is on and the host ~/.ssh exists at generation time.
+# Legacy ssh-feature footprint (whole host ~/.ssh directory mirrored
+# read-only, private keys included). No longer rendered; kept so the
+# compose reconciler strips it from pre-change harnesses on reconfigure.
 SSH_MOUNT_LINE = "      - ${OCF_SSH_DIR_PATH}:/home/${REMOTE_USER}/.ssh:ro"
+
+# The ssh feature's current footprint: one read-only bind mount per
+# allowlisted file under the host ~/.ssh directory (private key
+# material is never offered; see config.ssh_dir_candidates). These
+# lines are managed: the fresh render emits them and the compose
+# reconciler strips the whole prefix family then re-injects the
+# desired list, mirroring the managed ports block.
+SSH_FILE_MOUNT_PREFIX = "      - ${OCF_SSH_DIR_PATH}/"
+
+
+# Managed ssh-agent forwarding footprint (always on, not feature-gated):
+# the fixed host socket directory (``OCF_SSH_AGENT_DIR`` in .env) is
+# bind-mounted read-only at SSH_AGENT_DIR_TARGET and the container
+# SSH_AUTH_SOCK is pinned to the socket inside it. The directory mount
+# (shared inode) makes an agent started at any time — even while the
+# sandbox runs — visible without a restart. Because the host path is
+# fixed, both lines are static compose configuration: launch adds
+# nothing to `docker compose run` for agent forwarding. Managed lines:
+# the fresh render and the reconciler must stay identical.
+SSH_AGENT_DIR_TARGET = "/run/host-services"
+SSH_AGENT_SOCKET_NAME = "ssh-auth.sock"
+SSH_AGENT_SOCK_TARGET = f"{SSH_AGENT_DIR_TARGET}/{SSH_AGENT_SOCKET_NAME}"
+SSH_AGENT_MOUNT_LINE = f"      - ${{OCF_SSH_AGENT_DIR}}:{SSH_AGENT_DIR_TARGET}:ro"
+SSH_AGENT_SOCK_ENV_LINE = f"      - SSH_AUTH_SOCK={SSH_AGENT_SOCK_TARGET}"
+
+
+def ssh_file_mount_line(rel: str) -> str:
+    """Build the managed compose mount line for one allowlisted ssh file.
+
+    Args:
+        rel: File path relative to the host ~/.ssh directory (validated
+            at prompt time: relative, no ``..`` segments, no ``:``,
+            existing regular file).
+
+    Returns:
+        Compose volumes list entry binding the host file read-only at
+        the same relative path inside the container home.
+    """
+    return f"{SSH_FILE_MOUNT_PREFIX}{rel}:/home/${{REMOTE_USER}}/.ssh/{rel}:ro"
+
 
 # Container path of the docker feature's podman graph root in standard
 # mode (rootless outer daemon absent). The /usr/local/bin/docker wrapper
@@ -552,6 +591,7 @@ class TemplateHandler:
         java_build_tools: Optional[List[str]] = None,
         gitconfig_path: Optional[str] = None,
         ssh_dir_path: Optional[str] = None,
+        ssh_agent_dir: Optional[str] = None,
     ) -> str:
         """Render environment template with paths and the tool fragment.
 
@@ -571,6 +611,8 @@ class TemplateHandler:
                 /dev/null)
             ssh_dir_path: Host ``~/.ssh`` directory path when the ssh
                 feature is on and the directory exists, else None/""
+            ssh_agent_dir: Host ssh-agent socket directory (fixed
+                ``~/.ocframework/ssh-agent`` default), else None/""
 
         Returns:
             Rendered environment template
@@ -593,6 +635,7 @@ class TemplateHandler:
             "{{OCF_M2_SETTINGS_PATH}}": m2_settings_path or "",
             "{{OCF_GITCONFIG_PATH}}": gitconfig_path or "",
             "{{OCF_SSH_DIR_PATH}}": ssh_dir_path or "",
+            "{{OCF_SSH_AGENT_DIR}}": ssh_agent_dir or "",
             "{{GRADLE_ENV}}": gradle_env,
         }
 
@@ -607,6 +650,7 @@ class TemplateHandler:
         java_build_tools: Optional[List[str]] = None,
         agent_tool: str = DEFAULT_TOOL,
         podman_caps: bool = False,
+        ssh_files: Optional[List[str]] = None,
     ) -> str:
         """Render docker-compose template for the configured agent tool.
 
@@ -616,13 +660,15 @@ class TemplateHandler:
         Args:
             repo_root_name: Name of the repo
             optional_features: List of enabled optional features (e.g., ["python"])
-            port_mappings: List of Docker-style port mappings (e.g. ["8080:8080"])
+            port_mappings: List of Docker-style port mappings (e.g., ["8080:8080"])
             java_build_tools: Enabled Java build tools (e.g., ["maven"], ["gradle"]).
                 Empty/None mounts no build-tool volumes.
             agent_tool: Agent tool name ("opencode" | "qwen" | "dsh")
             podman_caps: Caps-mode selector for the docker feature —
                 switches the graph-root mount target and the security
                 block to the caps variants (rootless outer daemon)
+            ssh_files: ssh-feature allowlist of file paths relative to
+                the host ~/.ssh directory; empty/None mounts nothing
 
         Returns:
             Rendered docker-compose content
@@ -635,9 +681,10 @@ class TemplateHandler:
         # Mount order must match ComposeGenerator.rebuild_features exactly,
         # so a fresh render is reconcile-clean: npmrc + gitconfig mirrors
         # (always on, tool-agnostic, /dev/null fallback), python venv,
-        # Java build tools, Podman storage, ssh mirror (feature-gated,
-        # only when the host ~/.ssh exists — no /dev/null fallback for a
-        # directory target).
+        # Java build tools, Podman storage, ssh per-file mirrors
+        # (feature-gated, only when the host ~/.ssh exists — no
+        # /dev/null fallback for file mounts; private key material is
+        # never in the allowlist).
         additional_volume_mounts = f"\n{NPMRC_MOUNT_LINE}\n{GITCONFIG_MOUNT_LINE}"
         entrypoint = managed_entrypoint(
             spec.binary, "docker" in (optional_features or [])
@@ -675,8 +722,14 @@ class TemplateHandler:
                 f"{graph_root_target}"
             )
 
-        if host_ssh_dir_path("ssh" in (optional_features or [])):
-            additional_volume_mounts += f"\n{SSH_MOUNT_LINE}"
+        if host_ssh_dir_path("ssh" in (optional_features or [])) and ssh_files:
+            additional_volume_mounts += "".join(
+                f"\n{ssh_file_mount_line(rel)}" for rel in ssh_files
+            )
+        # Agent socket directory mount is always on: last managed mount
+        # line, after the ssh per-file block (must match the reconciler
+        # injection order byte for byte).
+        additional_volume_mounts += f"\n{SSH_AGENT_MOUNT_LINE}"
         security_lines = (
             (PODMAN_CAPS_SECURITY_LINES if podman_caps else PODMAN_SECURITY_LINES)
             if optional_features and "docker" in optional_features
@@ -712,6 +765,9 @@ class TemplateHandler:
             if optional_features and "docker" in optional_features
             else ""
         )
+        # Managed environment entry pinning the sandbox-interior
+        # ssh-agent endpoint; always on (see SSH_AGENT_SOCK_ENV_LINE).
+        ssh_agent_env_entry = f"\n{SSH_AGENT_SOCK_ENV_LINE}"
 
         replacements = {
             # Tool fragments first: replacement values may embed other
@@ -726,6 +782,7 @@ class TemplateHandler:
             "{{PODMAN_SECURITY}}": podman_security,
             "{{PORTS_SECTION}}": ports_section,
             "{{DOCKER_ENV_ENTRY}}": docker_env_entry,
+            "{{SSH_AGENT_ENV_ENTRY}}": ssh_agent_env_entry,
             "{{ENTRYPOINT}}": entrypoint,
         }
 

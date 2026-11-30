@@ -195,7 +195,31 @@ A named volume `docker-<repo>-<tool>` is mounted at the podman storage root (`/h
 
 Your host `~/.gitconfig` is mirrored read-only into the container at `/home/$REMOTE_USER/.gitconfig` — always on, refreshed by `reconfigure`. This propagates your commit identity (`user.name`/`user.email`), aliases, `insteadOf` URL rewrites and `safe.directory` entries. Host-only settings that cannot work inside the sandbox (GPG signing without keys, credential helpers referencing host binaries, absolute `[include]` paths) fail loudly rather than being sanitized.
 
-The optional `ssh` feature (selectable at `init`, toggleable at `reconfigure`) additionally mirrors your host `~/.ssh` directory (keys, `config`, `known_hosts`) read-only, enabling git push/pull over SSH remotes from inside the sandbox. Everything under `~/.ssh` — including private key material — becomes readable by the agent in the container; `:ro` prevents modification, not reads. Caveats: `known_hosts` cannot grow from inside, `ControlMaster` sockets cannot be created, and passphrase-protected keys cannot be unlocked non-interactively.
+The `ssh` feature (selectable at `init`, toggleable at `reconfigure`) mounts an **explicit allowlist of files** from your host `~/.ssh` directory read-only into the sandbox — one bind mount per file, never the whole directory. The wizard lists the mountable files it found (configuration, `known_hosts`, `*.pub` keys); private key material, sockets and non-regular files are never offered and can only be mounted by typing their path explicitly. Entries are re-validated at every launch, so removed files fail loudly instead of being silently created as directories by Docker. Mount caveats: `known_hosts` cannot grow from inside the sandbox, `ControlMaster` sockets cannot be created, and absolute `Include` directives in `~/.ssh/config` break (relative ones work).
+
+On top of that, the sandbox always gets your host **ssh-agent socket** — no feature, no configuration. `docker-compose.yaml` mounts the framework-owned socket directory (`~/.ocframework/ssh-agent`, recorded as `OCF_SSH_AGENT_DIR` in `.env`) read-only into the container and pins `SSH_AUTH_SOCK` to the stable socket inside it; `launch` adds nothing to the container for it. Start an agent at that path — at any time, even while the sandbox is already running — and it becomes available inside immediately, no restart needed:
+
+```sh
+export SSH_AUTH_SOCK=~/.ocframework/ssh-agent/ssh-auth.sock
+ssh-add -l >/dev/null 2>&1; [ $? -eq 2 ] && eval "$(rm -f "$SSH_AUTH_SOCK"; ssh-agent -a "$SSH_AUTH_SOCK")"
+ssh-add
+```
+
+The script is **idempotent**: `ssh-add -l` exits 0/1 when an agent is listening (even an empty one) and 2 when it cannot connect, so a live agent is reused, a stale socket file is replaced, and a fresh agent is started only when nothing is listening (a bare `ssh-agent -a` would otherwise fail with `Address already in use` on the second run). Line 3 (`ssh-add`) is the only interactive step — it prompts for the passphrase once per agent; put just lines 1–2 in your shell profile so every new shell reuses the agent without prompting. (The exact script with your resolved path, plus a stop command, is printed by `init`, `reconfigure` and `launch`.) Passphrase-protected keys work as long as they are loaded into that agent; a missing agent is harmless — ssh simply has no identities until you start one. Agent caveats: the host session's own `SSH_AUTH_SOCK` is not forwarded (no relay) — keys must live in an agent bound to the stable path; agents with their own fixed sockets (gnome-keyring, 1Password) need `ssh-agent -a` + `ssh-add`, or a `socat` relay into the stable path; to relocate the directory (e.g. exotic daemons or macOS), edit `OCF_SSH_AGENT_DIR` in `.env`.
+
+**Stopping the agent:**
+
+```sh
+# stop only the stable-path agent
+SSH_AUTH_SOCK=~/.ocframework/ssh-agent/ssh-auth.sock ssh-agent -k
+# stop every ssh-agent of yours — also your desktop session's
+# (gnome-keyring, systemd user agent, IDE agent forwarding)
+pkill -u "$USER" ssh-agent
+# verify: "Error connecting to agent" means it is stopped
+ssh-add -l
+```
+
+A stale socket file (agent killed without `-k`) is cleaned automatically by the next `ocframework launch`.
 
 ### Debug Configuration
 

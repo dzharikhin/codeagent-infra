@@ -6,6 +6,7 @@ from typing import List
 
 import pytest
 
+from opencode_framework.config import ssh_dir_candidates
 from opencode_framework.generators.templates import (
     DOCKER_ENV_COMMENT,
     DOCKER_HOST_ENV_LINE,
@@ -15,9 +16,12 @@ from opencode_framework.generators.templates import (
     GRADLE_OPTS_LINE,
     M2_SETTINGS_MOUNT_LINE,
     NPMRC_MOUNT_LINE,
+    SSH_AGENT_MOUNT_LINE,
+    SSH_AGENT_SOCK_ENV_LINE,
     SSH_MOUNT_LINE,
     TemplateHandler,
     managed_entrypoint,
+    ssh_file_mount_line,
 )
 from opencode_framework.sandbox import features
 from opencode_framework.sandbox.compose import ComposeGenerator
@@ -36,9 +40,10 @@ def _render_compose(
     features: List[str],
     ports: List[str] = None,
     java_build_tools: List[str] = None,
+    ssh_files: List[str] = None,
 ) -> str:
     return TemplateHandler.render_compose_template(
-        repo_name, features, ports, java_build_tools
+        repo_name, features, ports, java_build_tools, ssh_files=ssh_files
     )
 
 
@@ -72,11 +77,17 @@ class TestDetect:
         detected = DevcontainerGenerator.detect(dc)
         assert "docker" in detected
 
-    def test_detects_ssh_feature(self):
-        """The ssh footprint (openssh-client apt package) is detected."""
+    def test_ssh_never_detected_from_devcontainer(self):
+        """The ssh feature has no devcontainer footprint (ssh ships with
+        common-utils); its state lives in the compose per-file mounts,
+        so detect() never reports it — even for harnesses whose apt
+        entry still carries the legacy openssh-client marker."""
         dc = _dc_with_features("ssh")
+        dc["features"][DevcontainerGenerator.APT_PACKAGES_FEATURE_URL] = {
+            "packages": "ripgrep,openssh-client"
+        }
         detected = DevcontainerGenerator.detect(dc)
-        assert "ssh" in detected
+        assert detected == []
 
     def test_ssh_not_detected_without_package(self):
         dc = _dc_with_features("python")
@@ -283,23 +294,18 @@ class TestApplyDelta:
         assert "features" in dc
         assert DevcontainerGenerator.FEATURE_URL_MAP["python"] in dc["features"]
 
-    def test_add_ssh_merges_apt_package(self):
-        """ssh merges openssh-client into apt-packages, keeping docker's."""
-        dc = _dc_with_features("docker")
-        DevcontainerGenerator.apply_delta(dc, add=["ssh"], remove=[])
-        entry = dc["features"][DevcontainerGenerator.APT_PACKAGES_FEATURE_URL]
-        packages = entry["packages"].split(",")
-        assert "openssh-client" in packages
-        assert "podman" in packages
-
-    def test_remove_ssh_filters_apt_package(self):
-        """Removing ssh drops only openssh-client, keeping docker's."""
+    def test_apply_delta_ssh_is_noop(self):
+        """ssh has no devcontainer footprint: add/remove leave the
+        features dict untouched (including a legacy harness's
+        openssh-client marker, which stays to avoid pointless
+        rebuilds)."""
         dc = _dc_with_features("docker", "ssh")
+        DevcontainerGenerator._merge_apt_packages(dc["features"], ["openssh-client"])
         DevcontainerGenerator.apply_delta(dc, add=[], remove=["ssh"])
         entry = dc["features"][DevcontainerGenerator.APT_PACKAGES_FEATURE_URL]
         packages = entry["packages"].split(",")
-        assert "openssh-client" not in packages
         assert "podman" in packages
+        assert "openssh-client" in packages
 
 
 class TestRebuildFeatures:
@@ -319,14 +325,26 @@ class TestRebuildFeatures:
         )
 
     def _rebuild(
-        self, text: str, features: List[str], java_build_tools: List[str] = None
+        self,
+        text: str,
+        features: List[str],
+        java_build_tools: List[str] = None,
+        ssh_files: List[str] = None,
     ) -> str:
         return ComposeGenerator.rebuild_features(
-            text, self.REPO, features, java_build_tools=java_build_tools
+            text,
+            self.REPO,
+            features,
+            java_build_tools=java_build_tools,
+            ssh_files=ssh_files,
         )
 
     def assert_managed(
-        self, text: str, features: List[str], java_build_tools: List[str] = None
+        self,
+        text: str,
+        features: List[str],
+        java_build_tools: List[str] = None,
+        ssh_files: List[str] = None,
     ) -> None:
         has_docker = "docker" in features
         assert ("    privileged: true" in text.split("\n")) is False
@@ -358,8 +376,23 @@ class TestRebuildFeatures:
         assert NPMRC_MOUNT_LINE in text
         # Host ~/.gitconfig mirror mount is tool-agnostic and always present
         assert GITCONFIG_MOUNT_LINE in text
-        # Host ~/.ssh mirror mount accompanies the ssh feature
-        assert (SSH_MOUNT_LINE in text) is ("ssh" in features)
+        # ssh per-file mounts accompany the ssh feature plus a
+        # non-empty allowlist; the legacy whole-directory line is gone
+        listed = list(ssh_files or [])
+        assert (bool(listed) and "ssh" in features) is (
+            bool(listed) and all(ssh_file_mount_line(rel) in text for rel in listed)
+        )
+        assert SSH_MOUNT_LINE not in text
+        # Managed ssh-agent forwarding footprint is always present
+        # (not feature-gated, static compose lines)
+        assert SSH_AGENT_MOUNT_LINE in text
+        assert SSH_AGENT_SOCK_ENV_LINE in text
+        # The agent mount is the last managed mount, after any ssh
+        # per-file lines (fresh-render order)
+        if listed and "ssh" in features:
+            assert text.index(ssh_file_mount_line(listed[0])) < text.index(
+                SSH_AGENT_MOUNT_LINE
+            )
         # Host ~/.m2/settings.xml mirror mount accompanies the Maven feature
         assert (M2_SETTINGS_MOUNT_LINE in text) is (
             "java" in features and ("maven" in (java_build_tools or []))
@@ -380,20 +413,31 @@ class TestRebuildFeatures:
             assert "\nvolumes:" not in text
 
     def test_no_change_roundtrip(self):
-        for feats in (
-            [],
-            ["python"],
-            ["java"],
-            ["docker"],
-            ["python", "java"],
-            ["python", "java", "docker"],
-            ["nodejs"],
-            ["ssh"],
-            ["python", "ssh"],
+        for feats, ssh_files in (
+            ([], None),
+            (["python"], None),
+            (["java"], None),
+            (["docker"], None),
+            (["python", "java"], None),
+            (["python", "java", "docker"], None),
+            (["nodejs"], None),
+            (["ssh"], ["config", "known_hosts"]),
+            (["python", "ssh"], ["config"]),
         ):
-            text = _render_compose(self.REPO, feats)
-            rebuilt = self._rebuild(text, feats)
-            self.assert_managed(rebuilt, feats)
+            text = _render_compose(self.REPO, feats, ssh_files=ssh_files)
+            rebuilt = self._rebuild(text, feats, ssh_files=ssh_files)
+            self.assert_managed(rebuilt, feats, ssh_files=ssh_files)
+
+    def test_ssh_render_rebuild_byte_identical(self):
+        """A fresh render with ssh files survives the reconciler
+        unchanged (reconcile-clean, like the entrypoint contract)."""
+        text = _render_compose(
+            self.REPO, ["ssh"], ssh_files=["config", "sub/known_hosts"]
+        )
+        assert (
+            self._rebuild(text, ["ssh"], ssh_files=["config", "sub/known_hosts"])
+            == text
+        )
 
     def test_idempotent(self):
         """Applying the same feature set twice yields identical output."""
@@ -479,17 +523,25 @@ class TestRebuildFeatures:
 
     def test_toggle_ssh_on(self):
         text = _render_compose(self.REPO, [])
-        rebuilt = self._rebuild(text, ["ssh"])
-        assert SSH_MOUNT_LINE in rebuilt
+        rebuilt = self._rebuild(text, ["ssh"], ssh_files=["config"])
+        assert ssh_file_mount_line("config") in rebuilt
         assert GITCONFIG_MOUNT_LINE in rebuilt
 
     def test_toggle_ssh_off(self):
-        text = _render_compose(self.REPO, ["ssh"])
-        rebuilt = self._rebuild(text, [])
+        text = _render_compose(self.REPO, ["ssh"], ssh_files=["config"])
+        rebuilt = self._rebuild(text, [], ssh_files=[])
+        assert "OCF_SSH_DIR_PATH}/config" not in rebuilt
         assert SSH_MOUNT_LINE not in rebuilt
 
-    def test_ssh_mount_omitted_when_host_dir_missing(self, monkeypatch):
-        """No /dev/null fallback: the line is dropped when ~/.ssh is absent."""
+    def test_ssh_files_untouched_when_none_passed(self):
+        """ssh_files=None leaves the ssh mounts as-is (ports contract)."""
+        text = _render_compose(self.REPO, ["ssh"], ssh_files=["config"])
+        rebuilt = self._rebuild(text, ["ssh"])
+        assert ssh_file_mount_line("config") in rebuilt
+
+    def test_ssh_files_omitted_when_host_dir_missing(self, monkeypatch):
+        """No /dev/null fallback: the lines are dropped when ~/.ssh is
+        absent."""
         monkeypatch.setattr(
             "opencode_framework.generators.templates.host_ssh_dir_path",
             lambda enabled: "",
@@ -497,10 +549,50 @@ class TestRebuildFeatures:
         monkeypatch.setattr(
             "opencode_framework.sandbox.compose.host_ssh_dir_path", lambda enabled: ""
         )
-        text = _render_compose(self.REPO, ["ssh"])
-        assert SSH_MOUNT_LINE not in text
-        rebuilt = self._rebuild(text, ["ssh"])
+        text = _render_compose(self.REPO, ["ssh"], ssh_files=["config"])
+        assert "OCF_SSH_DIR_PATH}/config" not in text
+        rebuilt = self._rebuild(text, ["ssh"], ssh_files=["config"])
+        assert "OCF_SSH_DIR_PATH}/config" not in rebuilt
+
+    def test_legacy_ssh_dir_mount_stripped_on_rebuild(self):
+        """A pre-change harness's whole-directory ~/.ssh mount is
+        replaced by the reconciled per-file mounts."""
+        text = _render_compose(self.REPO, ["python"]) + ""
+        text = text.replace(
+            "    entrypoint:",
+            f"{SSH_MOUNT_LINE}\n    entrypoint:",
+        )
+        assert SSH_MOUNT_LINE in text
+        rebuilt = self._rebuild(text, ["ssh"], ssh_files=["config"])
         assert SSH_MOUNT_LINE not in rebuilt
+        assert ssh_file_mount_line("config") in rebuilt
+
+    def test_legacy_ssh_dir_mount_gone_when_disabled(self):
+        """Disabling ssh also removes the legacy whole-directory line."""
+        text = _render_compose(self.REPO, ["python"]).replace(
+            "    entrypoint:",
+            f"{SSH_MOUNT_LINE}\n    entrypoint:",
+        )
+        rebuilt = self._rebuild(text, [], ssh_files=[])
+        assert SSH_MOUNT_LINE not in rebuilt
+        assert "OCF_SSH_DIR_PATH" not in rebuilt
+
+    def test_detect_ssh_files_roundtrip(self):
+        """detect_ssh_files parses the managed per-file lines back into
+        the allowlist."""
+        text = _render_compose(
+            self.REPO, ["ssh"], ssh_files=["config", "sub/known_hosts"]
+        )
+        assert ComposeGenerator.detect_ssh_files(text) == [
+            "config",
+            "sub/known_hosts",
+        ]
+        assert ComposeGenerator.detect_ssh_files(_render_compose(self.REPO, [])) == []
+        legacy = _render_compose(self.REPO, []).replace(
+            "    entrypoint:",
+            f"{SSH_MOUNT_LINE}\n    entrypoint:",
+        )
+        assert ComposeGenerator.detect_ssh_files(legacy) == []
 
     def test_legacy_harness_gains_gitconfig_mount(self):
         """A pre-gitconfig compose gains the mirror line on any rebuild."""
@@ -1024,6 +1116,15 @@ class TestRenderComposeTemplateVolumeFix:
 class TestUpdateFeatures:
     """Tests for the high-level features.update_features orchestrator."""
 
+    @pytest.fixture(autouse=True)
+    def _hermetic_agent_dir(self, monkeypatch, tmp_path):
+        """update_features prepares the host ssh-agent socket directory;
+        keep tests off the real HOME."""
+        agent_dir = tmp_path / "ocframework-agent"
+        monkeypatch.setattr(features, "host_ssh_agent_dir", lambda env=None: agent_dir)
+        monkeypatch.setattr(features, "prepare_ssh_agent_dir", lambda d: True)
+        self.agent_dir = agent_dir
+
     def _seed_opencode(
         self,
         tmp_path: Path,
@@ -1201,7 +1302,7 @@ class TestUpdateFeatures:
         monkeypatch.setattr(
             features,
             "prompt_feature_changes",
-            lambda cur, jbt: (list(cur), list(jbt or [])),
+            lambda cur, jbt, ssh=None: (list(cur), list(jbt or []), []),
         )
         monkeypatch.setattr(features, "prompt_port_mappings", lambda cur=None: [])
 
@@ -1259,7 +1360,7 @@ class TestUpdateFeatures:
         monkeypatch.setattr(
             features,
             "prompt_feature_changes",
-            lambda cur, jbt: (list(cur), list(jbt or [])),
+            lambda cur, jbt, ssh=None: (list(cur), list(jbt or []), []),
         )
         monkeypatch.setattr(features, "prompt_port_mappings", lambda cur=None: [])
         opencode_dir = self._seed_opencode(tmp_path, ["docker"])
@@ -1305,7 +1406,7 @@ class TestUpdateFeatures:
         monkeypatch.setattr(
             features,
             "prompt_feature_changes",
-            lambda cur, jbt: (list(cur), list(jbt or [])),
+            lambda cur, jbt, ssh=None: (list(cur), list(jbt or []), []),
         )
         monkeypatch.setattr(features, "prompt_port_mappings", lambda cur=None: [])
         opencode_dir = self._seed_opencode(tmp_path, ["python"])
@@ -1324,7 +1425,7 @@ class TestUpdateFeatures:
         monkeypatch.setattr(
             features,
             "prompt_feature_changes",
-            lambda cur, jbt: (["python", "docker", "java"], ["maven"]),
+            lambda cur, jbt, ssh=None: (["python", "docker", "java"], ["maven"], []),
         )
         monkeypatch.setattr(features, "prompt_port_mappings", lambda cur=None: [])
         opencode_dir = self._seed_opencode(tmp_path, ["python"])
@@ -1348,7 +1449,7 @@ class TestUpdateFeatures:
         monkeypatch.setattr(
             features,
             "prompt_feature_changes",
-            lambda cur, jbt: (["python"], []),
+            lambda cur, jbt, ssh=None: (["python"], [], []),
         )
         opencode_dir = self._seed_opencode(tmp_path, [])
         (opencode_dir / "docker-compose.yaml").unlink()
@@ -1366,7 +1467,7 @@ class TestUpdateFeatures:
         monkeypatch.setattr(
             features,
             "prompt_feature_changes",
-            lambda cur, jbt: (list(cur), list(jbt or [])),
+            lambda cur, jbt, ssh=None: (list(cur), list(jbt or []), []),
         )
         monkeypatch.setattr(
             features, "prompt_port_mappings", lambda cur=None: ["8080:8080"]
@@ -1392,11 +1493,11 @@ class TestUpdateFeatures:
         opencode_dir = self._seed_opencode(tmp_path, ["java"])
 
         # Monkeypatch prompt to change java build tools to gradle
-        def mock_prompt(cur, jbt):
+        def mock_prompt(cur, jbt, ssh=None):
             # Keep java enabled, change build tools
             if "java" in cur:
                 jbt = ["gradle"]
-            return (list(cur), jbt)
+            return (list(cur), jbt, [])
 
         monkeypatch.setattr(features, "prompt_feature_changes", mock_prompt)
         monkeypatch.setattr(features, "prompt_port_mappings", lambda cur=None: [])
@@ -1449,7 +1550,7 @@ class TestUpdateFeatures:
         monkeypatch.setattr(
             features,
             "prompt_feature_changes",
-            lambda cur, jbt: (list(cur), list(jbt or [])),
+            lambda cur, jbt, ssh=None: (list(cur), list(jbt or []), []),
         )
         monkeypatch.setattr(features, "prompt_port_mappings", lambda cur=None: [])
 
@@ -1474,7 +1575,7 @@ class TestUpdateFeatures:
         monkeypatch.setattr(
             features,
             "prompt_feature_changes",
-            lambda cur, jbt: (list(cur), list(jbt or [])),
+            lambda cur, jbt, ssh=None: (list(cur), list(jbt or []), []),
         )
         monkeypatch.setattr(features, "prompt_port_mappings", lambda cur=None: [])
 
@@ -1495,7 +1596,7 @@ class TestUpdateFeatures:
         monkeypatch.setattr(
             features,
             "prompt_feature_changes",
-            lambda cur, jbt: (["java"], ["gradle"]),
+            lambda cur, jbt, ssh=None: (["java"], ["gradle"], []),
         )
         monkeypatch.setattr(features, "prompt_port_mappings", lambda cur=None: [])
         monkeypatch.setattr(features, "host_npmrc_path", lambda: "/home/alice/.npmrc")
@@ -1522,7 +1623,7 @@ class TestUpdateFeatures:
         monkeypatch.setattr(
             features,
             "prompt_feature_changes",
-            lambda cur, jbt: (["docker"], list(jbt or [])),
+            lambda cur, jbt, ssh=None: (["docker"], list(jbt or []), []),
         )
         monkeypatch.setattr(features, "prompt_port_mappings", lambda cur=None: [])
         monkeypatch.setattr(features, "host_npmrc_path", lambda: "")
@@ -1545,16 +1646,19 @@ class TestUpdateFeatures:
         compose = (opencode_dir / "docker-compose.yaml").read_text()
         assert DOCKER_HOST_ENV_LINE in compose
 
-    def test_ssh_toggle_updates_devcontainer_compose_and_env(
-        self, tmp_path: Path, monkeypatch
-    ):
-        """Enabling ssh end to end: openssh-client lands in apt-packages,
-        the compose gains the ~/.ssh mirror, .env records the host dir."""
+    def test_ssh_toggle_updates_compose_and_env(self, tmp_path: Path, monkeypatch):
+        """Enabling ssh end to end: the compose gains the per-file
+        mounts, .env records the host dir, and devcontainer.json is
+        untouched (the ssh binary ships with common-utils)."""
         monkeypatch.setattr(features, "is_interactive", lambda: True)
         monkeypatch.setattr(
             features,
             "prompt_feature_changes",
-            lambda cur, jbt: (["python", "ssh"], []),
+            lambda cur, jbt, ssh=None: (
+                ["python", "ssh"],
+                [],
+                ["config", "known_hosts"],
+            ),
         )
         monkeypatch.setattr(features, "prompt_port_mappings", lambda cur=None: [])
         monkeypatch.setattr(features, "host_gitconfig_path", lambda: "")
@@ -1565,19 +1669,70 @@ class TestUpdateFeatures:
             "opencode_framework.sandbox.compose.host_ssh_dir_path",
             lambda enabled: "/home/alice/.ssh" if enabled else "",
         )
+        alice_home = tmp_path / "alicehome"
+        ssh_home = alice_home / ".ssh"
+        ssh_home.mkdir(parents=True)
+        (ssh_home / "config").write_text("Host *\n")
+        (ssh_home / "known_hosts").write_text("")
+        monkeypatch.setattr(features, "get_local_home", lambda: alice_home)
         opencode_dir = self._seed_opencode(tmp_path, ["python"])
+        dc_before = (opencode_dir / "devcontainer.json").read_text()
         env_path = opencode_dir / ".env"
         env_path.write_text("OCF_AGENT_TOOL=opencode\n")
 
         result = features.update_features(opencode_dir, tmp_path.name, "opencode")
 
         assert result is True
-        dc = json.loads((opencode_dir / "devcontainer.json").read_text())
-        entry = dc["features"][DevcontainerGenerator.APT_PACKAGES_FEATURE_URL]
-        assert "openssh-client" in entry["packages"].split(",")
+        assert (opencode_dir / "devcontainer.json").read_text() == dc_before
         compose = (opencode_dir / "docker-compose.yaml").read_text()
-        assert SSH_MOUNT_LINE in compose
+        assert ssh_file_mount_line("config") in compose
+        assert ssh_file_mount_line("known_hosts") in compose
+        assert SSH_MOUNT_LINE not in compose
         assert "OCF_SSH_DIR_PATH=/home/alice/.ssh" in env_path.read_text()
+
+    def test_legacy_ssh_dir_mount_migrated_during_update(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """A pre-change harness (whole-directory ~/.ssh mount) migrates
+        non-interactively to the mountable files currently under
+        ~/.ssh."""
+        alice_home = tmp_path / "alicehome"
+        ssh_home = alice_home / ".ssh"
+        ssh_home.mkdir(parents=True)
+        (ssh_home / "config").write_text("Host *\n")
+        (ssh_home / "id_ed25519").write_text("-----BEGIN OPENSSH PRIVATE KEY-----\n")
+        monkeypatch.setattr(features, "get_local_home", lambda: alice_home)
+        monkeypatch.setattr(features, "is_interactive", lambda: False)
+        monkeypatch.setattr(
+            features, "ssh_dir_candidates", lambda: (["config"], ["id_ed25519"])
+        )
+        monkeypatch.setattr(features, "prompt_port_mappings", lambda cur=None: [])
+        monkeypatch.setattr(features, "host_gitconfig_path", lambda: "")
+        monkeypatch.setattr(
+            features, "host_ssh_dir_path", lambda e: "/home/alice/.ssh" if e else ""
+        )
+        monkeypatch.setattr(
+            "opencode_framework.sandbox.compose.host_ssh_dir_path",
+            lambda enabled: "/home/alice/.ssh" if enabled else "",
+        )
+        opencode_dir = self._seed_opencode(tmp_path, [])
+        compose_path = opencode_dir / "docker-compose.yaml"
+        compose_path.write_text(
+            compose_path.read_text().replace(
+                "    entrypoint:",
+                f"{SSH_MOUNT_LINE}\n    entrypoint:",
+            )
+        )
+        env_path = opencode_dir / ".env"
+        env_path.write_text("OCF_AGENT_TOOL=opencode\n")
+
+        result = features.update_features(opencode_dir, tmp_path.name, "opencode")
+
+        assert result is True
+        compose = compose_path.read_text()
+        assert SSH_MOUNT_LINE not in compose
+        assert ssh_file_mount_line("config") in compose
+        assert "id_ed25519" not in compose
 
 
 class TestMigrateLegacyDind:
@@ -1752,6 +1907,7 @@ class TestReconcileEnvForFeatures:
         "OCF_M2_SETTINGS_PATH=\n"
         "OCF_GITCONFIG_PATH=\n"
         "OCF_SSH_DIR_PATH=\n"
+        "OCF_SSH_AGENT_DIR=/home/alice/.ocframework/ssh-agent\n"
         "OCF_AGENT_TOOL=opencode\n"
         "OCF_MAIN_MODEL=anthropic/claude-opus-4-8\n"
     )
@@ -2072,3 +2228,413 @@ class TestReconcileEnvForFeatures:
 
         assert features.reconcile_env_for_features(env_path, []) is False
         assert "DOCKER_HOST=tcp://elsewhere:2375" in env_path.read_text()
+
+
+class TestParseSshFiles:
+    """Tests for features.parse_ssh_files."""
+
+    def test_parses_comma_list(self):
+        assert features.parse_ssh_files("config, known_hosts") == [
+            "config",
+            "known_hosts",
+        ]
+
+    def test_normalizes_dot_slash(self):
+        assert features.parse_ssh_files("./config, ./sub/x") == [
+            "config",
+            "sub/x",
+        ]
+
+    def test_dedups_first_occurrence_wins(self):
+        assert features.parse_ssh_files("config, known_hosts, config") == [
+            "config",
+            "known_hosts",
+        ]
+
+    def test_blank_entries_dropped(self):
+        assert features.parse_ssh_files(" , config , ") == ["config"]
+
+    def test_empty_string(self):
+        assert features.parse_ssh_files("") == []
+
+
+class TestValidateSshFileEntries:
+    """Tests for features.validate_ssh_file_entries."""
+
+    def _ssh_home(self, tmp_path: Path) -> Path:
+        ssh_home = tmp_path / "home" / ".ssh"
+        ssh_home.mkdir(parents=True)
+        (ssh_home / "config").write_text("Host *\n")
+        (ssh_home / "sub").mkdir()
+        (ssh_home / "sub" / "extra.conf").write_text("")
+        return ssh_home
+
+    def test_valid_relative_file_passes(self, tmp_path: Path):
+        valid, problems = features.validate_ssh_file_entries(
+            ["config"], self._ssh_home(tmp_path)
+        )
+        assert valid == ["config"]
+        assert problems == []
+
+    def test_nested_file_passes(self, tmp_path: Path):
+        valid, problems = features.validate_ssh_file_entries(
+            ["sub/extra.conf"], self._ssh_home(tmp_path)
+        )
+        assert valid == ["sub/extra.conf"]
+        assert problems == []
+
+    def test_absolute_rejected(self, tmp_path: Path):
+        valid, problems = features.validate_ssh_file_entries(
+            ["/etc/passwd"], self._ssh_home(tmp_path)
+        )
+        assert valid == []
+        assert "must be relative" in problems[0]
+
+    def test_dotdot_rejected(self, tmp_path: Path):
+        valid, problems = features.validate_ssh_file_entries(
+            ["../escape"], self._ssh_home(tmp_path)
+        )
+        assert valid == []
+        assert "'..' segments" in problems[0]
+
+    def test_colon_rejected(self, tmp_path: Path):
+        valid, problems = features.validate_ssh_file_entries(
+            ["a:b"], self._ssh_home(tmp_path)
+        )
+        assert valid == []
+        assert "':'" in problems[0]
+
+    def test_missing_rejected(self, tmp_path: Path):
+        valid, problems = features.validate_ssh_file_entries(
+            ["gone"], self._ssh_home(tmp_path)
+        )
+        assert valid == []
+        assert "not found" in problems[0]
+
+    def test_directory_rejected(self, tmp_path: Path):
+        valid, problems = features.validate_ssh_file_entries(
+            ["sub"], self._ssh_home(tmp_path)
+        )
+        assert valid == []
+        assert "not a regular file" in problems[0]
+
+    def test_socket_rejected(self, tmp_path: Path):
+        import socket as socket_mod
+
+        ssh_home = self._ssh_home(tmp_path)
+        sock = socket_mod.socket(socket_mod.AF_UNIX)
+        sock.bind(str(ssh_home / "agent.sock"))
+        valid, problems = features.validate_ssh_file_entries(["agent.sock"], ssh_home)
+        assert valid == []
+        assert "not a regular file" in problems[0]
+
+    def test_private_key_allowed_explicitly(self, tmp_path: Path):
+        """Private key material can be mounted when the user types it
+        explicitly; the caller is expected to warn."""
+        ssh_home = self._ssh_home(tmp_path)
+        (ssh_home / "id_ed25519").write_text("-----BEGIN OPENSSH PRIVATE KEY-----\n")
+        valid, problems = features.validate_ssh_file_entries(["id_ed25519"], ssh_home)
+        assert valid == ["id_ed25519"]
+        assert problems == []
+
+
+class TestPromptSshFiles:
+    """Tests for features.prompt_ssh_files."""
+
+    def _ssh_home(self, tmp_path: Path) -> Path:
+        home = tmp_path / "home"
+        ssh_home = home / ".ssh"
+        ssh_home.mkdir(parents=True)
+        (ssh_home / "config").write_text("Host *\n")
+        (ssh_home / "known_hosts").write_text("")
+        (ssh_home / "id_ed25519").write_text("-----BEGIN OPENSSH PRIVATE KEY-----\n")
+        return home
+
+    def _patch_candidates(self, monkeypatch, tmp_path: Path):
+        home = self._ssh_home(tmp_path)
+        monkeypatch.setattr(features, "get_local_home", lambda: home)
+        monkeypatch.setattr(features.typer, "echo", lambda *a, **kw: None)
+        return home
+
+    def test_defaults_to_candidates_and_parses(self, tmp_path: Path, monkeypatch):
+        self._patch_candidates(monkeypatch, tmp_path)
+        monkeypatch.setattr(
+            features.typer, "prompt", lambda *a, **kw: "config, known_hosts"
+        )
+        assert features.prompt_ssh_files() == ["config", "known_hosts"]
+
+    def test_current_list_is_the_default(self, tmp_path: Path, monkeypatch):
+        self._patch_candidates(monkeypatch, tmp_path)
+        seen = {}
+        monkeypatch.setattr(features.typer, "echo", lambda *a, **kw: None)
+
+        def fake_prompt(msg, default="", show_default=True):
+            seen["default"] = default
+            return default
+
+        monkeypatch.setattr(features.typer, "prompt", fake_prompt)
+        assert features.prompt_ssh_files(["config"]) == ["config"]
+        assert seen["default"] == "config"
+
+    def test_invalid_entry_reprompts(self, tmp_path: Path, monkeypatch):
+        self._patch_candidates(monkeypatch, tmp_path)
+        answers = iter(["/abs/path", "config"])
+
+        def fake_prompt(msg, default="", show_default=True):
+            return next(answers)
+
+        warnings: list = []
+        monkeypatch.setattr(features.typer, "prompt", fake_prompt)
+        monkeypatch.setattr(
+            features.typer,
+            "secho",
+            lambda *a, **kw: warnings.append(str(a[0])),
+        )
+        assert features.prompt_ssh_files([]) == ["config"]
+        assert any("must be relative" in w for w in warnings)
+
+    def test_private_selection_warns(self, tmp_path: Path, monkeypatch):
+        self._patch_candidates(monkeypatch, tmp_path)
+        monkeypatch.setattr(features.typer, "prompt", lambda *a, **kw: "id_ed25519")
+        warnings: list = []
+        monkeypatch.setattr(
+            features.typer,
+            "secho",
+            lambda *a, **kw: warnings.append(str(a[0])),
+        )
+        assert features.prompt_ssh_files([]) == ["id_ed25519"]
+        assert any("looks like a private key" in w for w in warnings)
+
+
+class TestSshDirCandidates:
+    """Tests for config.ssh_dir_candidates."""
+
+    def _home(self, tmp_path: Path) -> Path:
+        home = tmp_path / "home"
+        ssh_home = home / ".ssh"
+        ssh_home.mkdir(parents=True)
+        (ssh_home / "config").write_text("Host github.com\n")
+        (ssh_home / "known_hosts").write_text("github.com ssh-ed25519 AAA\n")
+        (ssh_home / "id_ed25519.pub").write_text("ssh-ed25519 AAA comment\n")
+        (ssh_home / "id_ed25519").write_text(
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXk=\n"
+        )
+        (ssh_home / "backup.pem").write_text("irrelevant content\n")
+        (ssh_home / "legacy").write_text("Proc-Type: 4,ENCRYPTED\n")
+        (ssh_home / "putty.ppk").write_text("PuTTY-User-Key-File-3\n")
+        (ssh_home / "config.d").mkdir()
+        (ssh_home / "config.d" / "work.conf").write_text("Host work\n")
+        (ssh_home / "a:b").write_text("unrenderable name\n")
+        return home
+
+    def test_classification(self, tmp_path: Path, monkeypatch):
+        home = self._home(tmp_path)
+        monkeypatch.setattr("opencode_framework.config.get_local_home", lambda: home)
+        mountable, excluded = ssh_dir_candidates()
+        assert mountable == [
+            "config",
+            "config.d/work.conf",
+            "id_ed25519.pub",
+            "known_hosts",
+        ]
+        assert excluded == ["a:b", "backup.pem", "id_ed25519", "legacy", "putty.ppk"]
+
+    def test_missing_dir_yields_empty(self, tmp_path: Path, monkeypatch):
+        monkeypatch.setattr(
+            "opencode_framework.config.get_local_home",
+            lambda: tmp_path / "nowhere",
+        )
+        assert ssh_dir_candidates() == ([], [])
+
+    def test_unreadable_file_fails_closed(self, tmp_path: Path, monkeypatch):
+        home = self._home(tmp_path)
+        monkeypatch.setattr("opencode_framework.config.get_local_home", lambda: home)
+        real_open = open
+
+        def fake_open(path, *args, **kwargs):
+            if str(path).endswith("known_hosts"):
+                raise PermissionError(13, "denied")
+            return real_open(path, *args, **kwargs)
+
+        monkeypatch.setattr("builtins.open", fake_open)
+        mountable, excluded = ssh_dir_candidates()
+        assert "known_hosts" in excluded
+        assert "known_hosts" not in mountable
+
+    def test_socket_file_skipped(self, tmp_path: Path, monkeypatch):
+        import socket as socket_mod
+
+        home = self._home(tmp_path)
+        sock = socket_mod.socket(socket_mod.AF_UNIX)
+        sock.bind(str(home / ".ssh" / "control-%r"))
+        monkeypatch.setattr("opencode_framework.config.get_local_home", lambda: home)
+        mountable, excluded = ssh_dir_candidates()
+        assert not any("control-" in entry for entry in mountable + excluded)
+
+
+class TestSshFeatureDescSuffix:
+    """Tests for the concrete file sample in the ssh feature prompt."""
+
+    @pytest.fixture(autouse=True)
+    def _quiet_prompts(self, monkeypatch):
+        monkeypatch.setattr(features.typer, "echo", lambda *a, **kw: None)
+        self.confirmed: list = []
+
+        def fake_confirm(msg, default=False):
+            self.confirmed.append(msg)
+            return False
+
+        monkeypatch.setattr(features.typer, "confirm", fake_confirm)
+
+    def test_suffix_lists_up_to_three_files(self, monkeypatch):
+        monkeypatch.setattr(
+            features,
+            "ssh_dir_candidates",
+            lambda: (
+                ["config", "known_hosts", "id_ed25519.pub", "certs/ca.pub"],
+                ["id_ed25519"],
+            ),
+        )
+        features.prompt_feature_changes([], None)
+        ssh_msg = next(m for m in self.confirmed if "SSH files" in m)
+        assert (
+            "found: ~/.ssh/config, ~/.ssh/known_hosts, "
+            "~/.ssh/id_ed25519.pub, +1 more" in ssh_msg
+        )
+        # private key never sampled (the .pub sibling is)
+        assert "~/.ssh/id_ed25519," not in ssh_msg
+        assert "~/.ssh/id_ed25519.pub" in ssh_msg
+
+    def test_no_suffix_when_nothing_mountable(self, monkeypatch):
+        monkeypatch.setattr(
+            features, "ssh_dir_candidates", lambda: ([], ["id_ed25519"])
+        )
+        features.prompt_feature_changes([], None)
+        ssh_msg = next(m for m in self.confirmed if "SSH files" in m)
+        assert "found:" not in ssh_msg
+
+
+class TestSshAgentManagedLines:
+    """The ssh-agent footprint as static managed compose lines."""
+
+    def test_legacy_harness_gains_agent_lines(self):
+        """A pre-agent-forwarding compose gains both managed lines on
+        any rebuild (the footprint is not feature-gated)."""
+        text = (
+            _render_compose("myrepo", ["python"])
+            .replace(SSH_AGENT_MOUNT_LINE + "\n", "")
+            .replace(SSH_AGENT_SOCK_ENV_LINE + "\n", "")
+        )
+        assert SSH_AGENT_MOUNT_LINE not in text
+        assert SSH_AGENT_SOCK_ENV_LINE not in text
+        rebuilt = ComposeGenerator.rebuild_features(
+            text, "myrepo", ["python"], ssh_files=[]
+        )
+        assert SSH_AGENT_MOUNT_LINE in rebuilt
+        assert SSH_AGENT_SOCK_ENV_LINE in rebuilt
+
+    def test_agent_lines_idempotent(self):
+        text = _render_compose("myrepo", ["docker"])
+        once = ComposeGenerator.rebuild_features(
+            text, "myrepo", ["docker"], ssh_files=[]
+        )
+        twice = ComposeGenerator.rebuild_features(
+            once, "myrepo", ["docker"], ssh_files=[]
+        )
+        assert once == twice
+        assert once == text
+
+    def test_agent_env_line_after_docker_host(self):
+        """Environment order matches the fresh render: XDG_CACHE_HOME,
+        DOCKER_HOST (docker feature), then the SSH_AUTH_SOCK entry."""
+        text = _render_compose("myrepo", ["docker"])
+        idx_cache = text.index("      - XDG_CACHE_HOME")
+        idx_docker = text.index(DOCKER_HOST_ENV_LINE)
+        idx_agent = text.index(SSH_AGENT_SOCK_ENV_LINE)
+        assert idx_cache < idx_docker < idx_agent
+
+    def test_agent_env_line_after_xdg_without_docker(self):
+        text = _render_compose("myrepo", [])
+        idx_cache = text.index("      - XDG_CACHE_HOME")
+        idx_agent = text.index(SSH_AGENT_SOCK_ENV_LINE)
+        assert idx_cache < idx_agent
+
+
+class TestReconcileSshAgentDir:
+    """OCF_SSH_AGENT_DIR management in reconcile_env_for_features."""
+
+    @pytest.fixture(autouse=True)
+    def _pin_default_dir(self, monkeypatch):
+        monkeypatch.setattr(
+            features,
+            "host_ssh_agent_dir",
+            lambda env=None: Path("/home/alice/.ocframework/ssh-agent"),
+        )
+
+    def _seed_without_key(self, tmp_path: Path) -> Path:
+        env_path = tmp_path / ".env"
+        env_path.write_text("OCF_SSH_DIR_PATH=\nOCF_AGENT_TOOL=opencode\n")
+        return env_path
+
+    def test_inserted_when_missing(self, tmp_path: Path):
+        env_path = self._seed_without_key(tmp_path)
+        assert features.reconcile_env_for_features(env_path, []) is True
+        content = env_path.read_text()
+        assert "OCF_SSH_AGENT_DIR=/home/alice/.ocframework/ssh-agent" in content
+        assert "OCF_SSH_DIR_PATH=\n" in content
+
+    def test_user_value_preserved(self, tmp_path: Path, monkeypatch):
+        monkeypatch.setattr(features, "host_npmrc_path", lambda: "")
+        monkeypatch.setattr(features, "host_m2_settings_path", lambda _: "")
+        monkeypatch.setattr(features, "host_gitconfig_path", lambda: "")
+        monkeypatch.setattr(features, "host_ssh_dir_path", lambda _: "")
+        env_path = tmp_path / ".env"
+        env_path.write_text(
+            TestReconcileEnvForFeatures.BASE_ENV.replace(
+                "OCF_SSH_AGENT_DIR=/home/alice/.ocframework/ssh-agent",
+                "OCF_SSH_AGENT_DIR=/custom/agent-dir",
+            )
+        )
+        assert features.reconcile_env_for_features(env_path, []) is False
+        assert "OCF_SSH_AGENT_DIR=/custom/agent-dir" in env_path.read_text()
+
+    def test_inserted_after_ssh_dir_key(self, tmp_path: Path):
+        env_path = self._seed_without_key(tmp_path)
+        features.reconcile_env_for_features(env_path, [])
+        lines = env_path.read_text().splitlines()
+        assert lines.index("OCF_SSH_DIR_PATH=") < lines.index(
+            "OCF_SSH_AGENT_DIR=/home/alice/.ocframework/ssh-agent"
+        )
+
+    def test_update_features_prepares_agent_dir(self, tmp_path: Path, monkeypatch):
+        """update_features creates the socket directory so the printed
+        start command works immediately (and Docker never creates a
+        root-owned one for the managed mount)."""
+        monkeypatch.setattr(features, "is_interactive", lambda: False)
+        monkeypatch.setattr(features, "prompt_port_mappings", lambda cur=None: [])
+        monkeypatch.setattr(features, "host_gitconfig_path", lambda: "")
+        monkeypatch.setattr(features, "host_ssh_dir_path", lambda _: "")
+        monkeypatch.setattr(features, "ssh_dir_candidates", lambda: ([], []))
+        agent_dir = tmp_path / "agentdir"
+        monkeypatch.setattr(features, "host_ssh_agent_dir", lambda env=None: agent_dir)
+        prepared: list = []
+        monkeypatch.setattr(
+            features,
+            "prepare_ssh_agent_dir",
+            lambda d: prepared.append(d) or True,
+        )
+        opencode_dir = tmp_path / ".opencode"
+        opencode_dir.mkdir()
+        (opencode_dir / "devcontainer.json").write_text(
+            json.dumps({"features": {}}) + "\n"
+        )
+        (opencode_dir / "docker-compose.yaml").write_text(_render_compose("repo", []))
+        (opencode_dir / ".env").write_text("OCF_AGENT_TOOL=opencode\n")
+
+        features.update_features(opencode_dir, tmp_path.name, "opencode")
+
+        assert prepared == [agent_dir]
+        assert "OCF_SSH_AGENT_DIR=" in (opencode_dir / ".env").read_text()
+        assert (
+            SSH_AGENT_MOUNT_LINE in (opencode_dir / "docker-compose.yaml").read_text()
+        )

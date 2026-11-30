@@ -21,9 +21,13 @@ from opencode_framework.generators.templates import (
     PODMAN_CAPS_SECURITY_LINES,
     PODMAN_GRAPH_ROOT_TARGET,
     PODMAN_SECURITY_LINES,
+    SSH_AGENT_MOUNT_LINE,
+    SSH_AGENT_SOCK_ENV_LINE,
+    SSH_FILE_MOUNT_PREFIX,
     SSH_MOUNT_LINE,
     TemplateHandler,
     managed_entrypoint,
+    ssh_file_mount_line,
 )
 
 
@@ -48,6 +52,7 @@ class ComposeGenerator(FileGenerator):
             java_build_tools=ctx.java_build_tools,
             agent_tool=ctx.agent_tool,
             podman_caps=ctx.podman_caps,
+            ssh_files=ctx.ssh_files,
         )
         compose_path.write_text(compose_content)
 
@@ -81,6 +86,32 @@ class ComposeGenerator(FileGenerator):
         return ports
 
     @staticmethod
+    def detect_ssh_files(compose_text: str) -> List[str]:
+        """Extract the ssh-feature file allowlist from a compose file.
+
+        Scans for managed per-file mount lines
+        (``- ${OCF_SSH_DIR_PATH}/<rel>:...:ro``) and collects the
+        relative paths. The legacy whole-directory mount line does not
+        match the prefix and is ignored here (it carries no list).
+
+        Args:
+            compose_text: Current docker-compose.yaml content
+
+        Returns:
+            List of file paths relative to the host ~/.ssh directory
+        """
+        pattern = re.compile(
+            r"^      - \$\{OCF_SSH_DIR_PATH\}/(.+):"
+            r"/home/\$\{REMOTE_USER\}/\.ssh/\1:ro$"
+        )
+        files: List[str] = []
+        for line in compose_text.split("\n"):
+            match = pattern.match(line)
+            if match and match.group(1) not in files:
+                files.append(match.group(1))
+        return files
+
+    @staticmethod
     def rebuild_features(
         compose_text: str,
         repo_name: str,
@@ -89,21 +120,30 @@ class ComposeGenerator(FileGenerator):
         java_build_tools: Optional[List[str]] = None,
         agent_tool: str = DEFAULT_TOOL,
         podman_caps: bool = False,
+        ssh_files: Optional[List[str]] = None,
     ) -> str:
         """Surgically update feature-dependent parts of a compose file.
 
         Strips the managed feature footprints (security block, python/java
         volume mounts and their top-level volume keys, the entrypoint, the
         managed ports block, the host dotfile mirror mounts, the managed
-        DOCKER_HOST environment entry, plus the legacy DinD privileged line
-        and ``/var/lib/docker`` volume) and re-injects only those for the
-        requested feature set.  All other lines (environment, custom
-        mounts, user-added security list entries, user-added volumes) are
-        preserved.
+        DOCKER_HOST environment entry, the ssh per-file mounts and the
+        legacy whole-directory ~/.ssh mount, the managed ssh-agent socket
+        directory mount with its SSH_AUTH_SOCK entry, plus the legacy DinD
+        privileged line and ``/var/lib/docker`` volume) and re-injects
+        only those for the requested feature set.  All other lines
+        (environment, custom mounts, user-added security list entries,
+        user-added volumes) are preserved.
+
+        The ssh-agent footprint is not feature-gated and is always
+        re-injected (fixed host path via ``OCF_SSH_AGENT_DIR``), so
+        pre-change harnesses gain agent forwarding on any rebuild.
 
         When ``port_mappings`` is ``None`` the ports block is left untouched.
         When it is a list (including empty) the ports block is reconciled to
-        exactly that set.
+        exactly that set. ``ssh_files`` follows the same contract for the
+        ssh-feature per-file mounts (including the legacy whole-directory
+        line, which is always dropped when the list is reconciled).
 
         ``podman_caps`` selects the docker feature's mode: caps mode
         (rootless outer daemon) mounts the graph root at
@@ -124,6 +164,8 @@ class ComposeGenerator(FileGenerator):
                 Empty/None mounts no build-tool volumes.
             agent_tool: Agent tool name ("opencode" | "qwen" | "dsh")
             podman_caps: Caps-mode selector for the docker feature
+            ssh_files: Desired ssh-feature file allowlist (paths relative
+                to the host ~/.ssh), or None to leave the mounts as-is
 
         Returns:
             Updated compose file content
@@ -176,7 +218,6 @@ class ComposeGenerator(FileGenerator):
         m2_settings_mount = M2_SETTINGS_MOUNT_LINE
         npmrc_mount = NPMRC_MOUNT_LINE
         gitconfig_mount = GITCONFIG_MOUNT_LINE
-        ssh_mount = SSH_MOUNT_LINE
         managed_volume_entries = (
             managed_volume_keys("venv", repo_name, spec.name)
             + managed_volume_keys("m2", repo_name, spec.name)
@@ -207,7 +248,6 @@ class ComposeGenerator(FileGenerator):
             legacy_dind_mount,
             npmrc_mount,
             gitconfig_mount,
-            ssh_mount,
             f"  {managed_volume_name('venv', repo_name, spec.name)}:",
             f"  {managed_volume_name('m2', repo_name, spec.name)}:",
             f"  {managed_volume_name('gradle', repo_name, spec.name)}:",
@@ -215,6 +255,8 @@ class ComposeGenerator(FileGenerator):
             *managed_volume_entries,
             *security_lines,
             DOCKER_HOST_ENV_LINE,
+            SSH_AGENT_MOUNT_LINE,
+            SSH_AGENT_SOCK_ENV_LINE,
             "    privileged: true",
         }
 
@@ -234,6 +276,8 @@ class ComposeGenerator(FileGenerator):
 
         if port_mappings is not None:
             lines = ComposeGenerator._strip_managed_ports(lines)
+        if ssh_files is not None:
+            lines = ComposeGenerator._strip_managed_ssh_files(lines)
 
         # Pass 1: drop managed footprints, rewrite entrypoint value.
         # Block keys (security_opt/cap_add/devices) survive when they
@@ -283,9 +327,16 @@ class ComposeGenerator(FileGenerator):
             lines, "    working_dir", security_block
         )
 
-        # Managed sandbox-interior Docker API endpoint (environment
-        # block): anchored after the XDG entries so the reconciled file
-        # matches the fresh render byte for byte.
+        # Managed sandbox-interior endpoints (environment block):
+        # anchored after the XDG entries so the reconciled file matches
+        # the fresh render byte for byte. The ssh-agent entry is always
+        # on (not feature-gated); the Docker API entry is
+        # docker-feature-gated. Insert the agent line first so the
+        # Docker entry lands between XDG and the agent entry, matching
+        # the fresh render order.
+        lines = ComposeGenerator._insert_after_line(
+            lines, "      - XDG_CACHE_HOME", SSH_AGENT_SOCK_ENV_LINE
+        )
         if has_docker:
             lines = ComposeGenerator._insert_after_line(
                 lines, "      - XDG_CACHE_HOME", DOCKER_HOST_ENV_LINE
@@ -306,11 +357,19 @@ class ComposeGenerator(FileGenerator):
                 mounts.append(gradle_mount)
         if has_docker:
             mounts.append(caps_docker_mount if podman_caps else docker_mount)
-        # Directory target: no /dev/null fallback, so the line is only
-        # injected when the feature is on and the host ~/.ssh exists
-        # (mirrors the fresh-render gate in render_compose_template).
-        if host_ssh_dir_path("ssh" in optional_features):
-            mounts.append(ssh_mount)
+        # Directory target: no /dev/null fallback, so the lines are only
+        # injected when the feature is on, the host ~/.ssh exists and
+        # the allowlist is non-empty (mirrors the fresh-render gate in
+        # render_compose_template). Private key material never enters
+        # the allowlist (prompt-time validation).
+        if ssh_files and "ssh" in optional_features and host_ssh_dir_path(True):
+            mounts.extend(ssh_file_mount_line(rel) for rel in ssh_files)
+        # Managed ssh-agent socket directory mount, always on: last
+        # managed mount, after the ssh per-file block (fresh-render
+        # order). The fixed host path (OCF_SSH_AGENT_DIR in .env) is
+        # what makes this a static compose line — launch adds nothing
+        # to `docker compose run` for agent forwarding.
+        mounts.append(SSH_AGENT_MOUNT_LINE)
         if mounts:
             lines = ComposeGenerator._insert_before_line(
                 lines, "    entrypoint", mounts
@@ -336,6 +395,20 @@ class ComposeGenerator(FileGenerator):
             )
 
         return "\n".join(lines) + "\n"
+
+    @staticmethod
+    def _strip_managed_ssh_files(lines: List[str]) -> List[str]:
+        """Remove ssh-feature mount lines.
+
+        Drops every managed per-file mount (``${OCF_SSH_DIR_PATH}/...``
+        prefix family) and the legacy whole-directory ``~/.ssh`` mount
+        line from pre-change harnesses. User-added volumes are kept.
+        """
+        return [
+            line
+            for line in lines
+            if line != SSH_MOUNT_LINE and not line.startswith(SSH_FILE_MOUNT_PREFIX)
+        ]
 
     @staticmethod
     def _strip_managed_ports(lines: List[str]) -> List[str]:

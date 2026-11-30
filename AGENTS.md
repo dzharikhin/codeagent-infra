@@ -128,6 +128,14 @@ prompt; multiple valid configs without a TTY or `--tool` is a hard error.
 Args after `--` pass through to the agent binary; generated documentation
 commands always include `--tool <name>`.
 
+`launch` adds as little as possible to the standard `docker compose run`:
+static configuration lives in the tracked harness files (compose,
+`.env`, devcontainer.json). Launch injects only what is inherently
+per-session — `OCF_IMAGE_ID`, `PWD`, `OCF_SESSION_SUFFIX`, port
+publication (`--service-ports`/`--publish`), the `--env` pass-through,
+`--name`, ACP's `-T`. No per-run `--volume`; session-scoped concerns
+go through env interpolation of managed compose lines.
+
 ### Build vs Runtime
 
 1. **DevContainer (build)** — `devcontainer.json` defines the image via
@@ -163,7 +171,7 @@ tool-specific ones must be prefixed.
 | Family | Variables |
 |---|---|
 | shared (no prefix) | `REMOTE_USER`, `XDG_*` |
-| sandbox | `OCF_IMAGE_ID`, `OCF_LOCAL_FRAMEWORK_PATH`, `OCF_LOCAL_PROJECTS_DIR`, `OCF_LOCAL_REPO_ROOT`, `OCF_REMOTE_FRAMEWORK_CONFIG_PATH`, `OCF_SESSION_SUFFIX`, `OCF_NPMRC_PATH`, `OCF_M2_SETTINGS_PATH`, `OCF_GITCONFIG_PATH`, `OCF_SSH_DIR_PATH` |
+| sandbox | `OCF_IMAGE_ID`, `OCF_LOCAL_FRAMEWORK_PATH`, `OCF_LOCAL_PROJECTS_DIR`, `OCF_LOCAL_REPO_ROOT`, `OCF_REMOTE_FRAMEWORK_CONFIG_PATH`, `OCF_SESSION_SUFFIX`, `OCF_NPMRC_PATH`, `OCF_M2_SETTINGS_PATH`, `OCF_GITCONFIG_PATH`, `OCF_SSH_DIR_PATH`, `OCF_SSH_AGENT_DIR` |
 | agent tool | `OCF_AGENT_TOOL`, `OCF_AGENT_VERSION` |
 | agent layers | `OCF_GLOBAL_CONFIG_PATH` (dir for opencode, file for qwen/dsh), `OCF_GLOBAL_AUTH_PATH` (opencode, dsh) |
 | agent defaults via env | `OCF_MAIN_MODEL`, `OCF_BUILD_MODEL`, `OCF_SMALL_MODEL`, `OCF_PLAN_MAX_BEFORE_RESPONSE_STEPS`, `OCF_BUILD_MAX_BEFORE_RESPONSE_STEPS` |
@@ -184,7 +192,11 @@ tool-specific ones must be prefixed.
   `OCF_GITCONFIG_PATH`, `OCF_SSH_DIR_PATH`) resolve at generation time
   (`init`) and are surgically refreshed by `reconfigure`
   (`features.reconcile_env_for_features` never regenerates `.env`); compose
-  uses `${VAR:-/dev/null}` fallbacks (ssh excepted).
+  uses `${VAR:-/dev/null}` fallbacks (ssh excepted). The fixed
+  ssh-agent socket directory `OCF_SSH_AGENT_DIR`
+  (`~/.ocframework/ssh-agent` default) is written at `init` and only
+  INSERTED when missing — user-edited values survive every
+  `reconfigure` (a framework decision, not host state).
 - Renamed keys are not migrated: a `.env` contradicting its config
   directory (e.g. mismatched `OCF_AGENT_TOOL`) is a hard launch error —
   regenerate via `ocframework init --force --tool <tool>`.
@@ -221,8 +233,10 @@ Read-only mounts:
   `~/.dsh/.credentials.yaml` (global if present, else framework stubs /
   `/dev/null`).
 - Host `~/.npmrc` (every tool), `~/.m2/settings.xml` (maven feature),
-  `~/.gitconfig` (every tool), `~/.ssh` (ssh feature, only when the host
-  directory exists).
+  `~/.gitconfig` (every tool), `~/.ssh` file allowlist (ssh feature;
+  one read-only line per allowlisted file, never the whole directory —
+  see Host Identity Mirrors), the fixed ssh-agent socket directory
+  (`~/.ocframework/ssh-agent`, always on — see Host Identity Mirrors).
 
 Read-write mounts:
 - `<config_dir>/runtime_data/`.
@@ -378,14 +392,59 @@ With the `java` feature, `init`/`reconfigure` prompt for Maven/Gradle:
   identical host path). Host-only settings are tolerated, not sanitized —
   GPG signing without keys, host credential helpers, absolute `[include]`
   paths fail loudly. Only `~/.gitconfig`, not `~/.config/git/config`.
-- The `ssh` feature mirrors `~/.ssh` → `/home/$REMOTE_USER/.ssh:ro` (keys,
-  `config`, `known_hosts`); footprint is the `openssh-client` apt package
-  (also the detection marker). The mount line is emitted only when the
-  feature is on AND the host directory exists — no `/dev/null` fallback (a
-  char device at `~/.ssh` breaks ssh); `reconfigure` picks it up after the
-  directory appears. Everything under `~/.ssh`, including private keys, is
-  readable by the agent (`:ro` prevents modification, not reads). Caveats:
-  `known_hosts` cannot grow from inside, no ControlMaster sockets,
-  passphrase keys cannot unlock non-interactively, absolute `Include`
-  directives break (relative ones work). No SSH agent forwarding
-  (`SSH_AUTH_SOCK` deliberately not propagated).
+- The `ssh` feature mounts an explicit allowlist of files from host
+  `~/.ssh` read-only at `/home/$REMOTE_USER/.ssh/<rel>` — one managed
+  compose line per file (`${OCF_SSH_DIR_PATH}/<rel>:...:ro`). There is
+  no devcontainer footprint: the ssh binary ships with the base image's
+  common-utils feature (no rebuild, ever). The allowlist is prompted at
+  `init`/`reconfigure` like the ports block — default: the mountable
+  files currently under `~/.ssh`; private key material (content markers
+  + key-like names, fail-closed on read errors via
+  `config.ssh_dir_candidates`/`looks_like_private_key`), non-regular
+  files and `:`-containing names are never offered, only mountable by
+  typing them explicitly (warning printed). The feature flag lives in
+  the compose file (`detect_ssh_files`; devcontainer `detect()` never
+  reports ssh), reconciled like ports (`None` = untouched, legacy
+  `SSH_MOUNT_LINE` whole-directory line stripped always). Entries whose
+  host file disappeared are dropped at `reconfigure` (warning) and are
+  a hard `launch` error (docker's short bind syntax would create a
+  directory at the missing host path — `launch` never creates host
+  paths). Legacy harnesses with the whole-directory mount (private keys
+  included) hard-error at `launch` with a reconfigure remediation;
+  `reconfigure` migrates them non-interactively to the current
+  mountable set. No `/dev/null` fallback (the lines are only emitted
+  when the feature is on, the host directory exists and the allowlist
+  is non-empty). Caveats: `known_hosts` cannot grow from inside, no
+  ControlMaster sockets, absolute `Include` directives break (relative
+  ones work), a mounted key absent from the agent fails fast
+  (`Permission denied (publickey)`, no passphrase hang).
+- Host ssh-agent forwarding is always on (not feature-gated) and is
+  static compose configuration: the fixed host socket directory
+  (`OCF_SSH_AGENT_DIR`, default `~/.ocframework/ssh-agent`, prepared
+  by `init`/`reconfigure`/`launch` via `prepare_ssh_agent_dir` — mkdir
+  0700, dead socket files unlinked so `ssh-agent -a` can bind) is
+  bind-mounted read-only at `SSH_AGENT_DIR_TARGET`
+  (`/run/host-services`) with the managed `SSH_AUTH_SOCK` entry
+  (`SSH_AGENT_SOCK_TARGET` = `/run/host-services/ssh-auth.sock`)
+  anchored after `DOCKER_HOST_ENV_LINE`. Because the host path is
+  fixed, launch adds nothing to `docker compose run` for forwarding —
+  it only validates (`_validate_ssh_mounts`: footprint absent on
+  pre-change harnesses → YELLOW reconfigure note; mount line present
+  but `OCF_SSH_AGENT_DIR` empty → hard error) and reports. The
+  directory mount (shared inode) makes an agent started at any time —
+  even while the sandbox runs — visible without a restart; agent
+  restarts at the stable path need no relaunch either (a single-file
+  bind would pin one inode and go stale). The host `SSH_AUTH_SOCK` is
+  deliberately not consulted (no relay): agents bind the stable path
+  via `ssh-agent -a <socket>` — an idempotent start script
+  (`ssh_agent_start_commands`: `ssh-add -l` exit codes 0/1 = live
+  agent, reuse; 2 = no/stale socket, replace and start; line 3 loads
+  keys) is printed in the init/reconfigure command summary
+  (`_echo_usage_commands`, with a `Stop agent:` line) and in a YELLOW
+  launch warning when no agent is listening (fail-open: mounted
+  unencrypted keys keep working; dir preparation failure → warning);
+  stopping instructions (`SSH_AUTH_SOCK=<path> ssh-agent -k`,
+  `pkill -u $USER ssh-agent`) are documented in README.
+  `build_docker_env` strips `SSH_AUTH_SOCK` and the
+  `--env` pass-through skips it, so the raw host path never overrides
+  the managed entry.
