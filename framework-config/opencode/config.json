@@ -29,9 +29,9 @@
     { "action": "edit", "resource": "*", "effect": "allow" },
     { "action": "webfetch", "resource": "*", "effect": "allow" },
     { "action": "shell", "resource": "*", "effect": "allow" },
-    { "action": "shell", "resource": "git add *", "effect": "ask" },
-    { "action": "shell", "resource": "git commit *", "effect": "ask" },
-    { "action": "shell", "resource": "git push *", "effect": "ask" }
+    { "action": "shell", "resource": "git push *", "effect": "ask" },
+    { "action": "shell", "resource": "git -* push *", "effect": "ask" },
+    { "action": "shell", "resource": "git-push*", "effect": "ask" }
   ],
   "policies": [
     { "action": "integration.connect", "resource": "*", "effect": "deny" }
