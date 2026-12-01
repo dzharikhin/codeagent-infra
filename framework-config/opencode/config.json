@@ -5,7 +5,6 @@
   "plugins": [
     "opencode-handoff@0.7.0",
     "@mohak34/opencode-notifier@latest",
-    "opencode-models-discovery@latest",
     {
       "package": "github:dzharikhin/ocf-cost-guard-plugin#v1.0.0"
     }
