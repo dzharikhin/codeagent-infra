@@ -1,47 +1,42 @@
 {
   "$schema": "https://opencode.ai/config.json",
   "share": "disabled",
-  "autoupdate": "notify",
-  "lsp": true,
-  "plugin": [
-    "opencode-handoff@0.5.0",
+  "update": "notify",
+  "plugins": [
+    "opencode-handoff@0.7.0",
     "@mohak34/opencode-notifier@latest",
-    "opencode-cost-guard@1.1.1",
-    "opencode-models-discovery@latest"
+    "opencode-models-discovery@latest",
+    {
+      "package": "github:dzharikhin/ocf-cost-guard-plugin#v1.0.0"
+    }
   ],
   "model": "{env:OCF_MAIN_MODEL}",
-  "small_model": "{env:OCF_SMALL_MODEL}",
   "default_agent": "plan",
-  "agent": {
+  "agents": {
     "plan": {
-      "model": "{env:OCF_MAIN_MODEL}",
-      "permission": {
-        "session": "allow",
-        "read": "allow"
-      },
-      "steps": {env:PLAN_MAX_BEFORE_RESPONSE_STEPS}
+      "model": "{env:OCF_MAIN_MODEL}"
     },
     "build": {
-      "model": "{env:OCF_BUILD_MODEL}",
-      "permission": {
-        "session": "allow"
-      },
-      "steps": {env:BUILD_MAX_BEFORE_RESPONSE_STEPS}
+      "model": "{env:OCF_BUILD_MODEL}"
+    },
+    "title": {
+      "model": "{env:OCF_SMALL_MODEL}"
     }
   },
-  "permission": {
-    "read": {
-      "*": "allow"
-    },
-    "external_directory": "allow",
-    "edit": "allow",
-    "bash": {
-      "*": "allow",
-      "git add *": "ask",
-      "git commit *": "ask",
-      "git push *": "ask"
-    },
-    "webfetch": "allow",
-    "session": "deny"
+  "permissions": [
+    { "action": "external_directory", "resource": "*", "effect": "allow" },
+    { "action": "read", "resource": "*", "effect": "allow" },
+    { "action": "edit", "resource": "*", "effect": "allow" },
+    { "action": "webfetch", "resource": "*", "effect": "allow" },
+    { "action": "shell", "resource": "*", "effect": "allow" },
+    { "action": "shell", "resource": "git push *", "effect": "ask" },
+    { "action": "shell", "resource": "git -* push *", "effect": "ask" },
+    { "action": "shell", "resource": "git-push*", "effect": "ask" }
+  ],
+  "policies": [
+    { "action": "integration.connect", "resource": "*", "effect": "deny" }
+  ],
+  "experimental": {
+    "todo": true
   }
 }

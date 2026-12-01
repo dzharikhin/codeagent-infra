@@ -43,7 +43,7 @@ effective config = global < framework < project (optional) < env < CLI args
 #### Layer 1: Global User Level
 
 Global settings are discovered automatically at fixed per-tool paths:
-- opencode: `~/.config/opencode` (configuration directory), `~/.local/share/opencode/auth.json` (authentication)
+- opencode: `~/.config/opencode` (configuration directory, incl. `.env` with provider API keys and `cli.json` terminal settings). Authentication is env-only: the sandbox never stores credentials (the read-only `auth.json` is the framework's empty stub, and connecting providers from inside is denied), so there is no host auth mirror on v2
 - qwen: `~/.qwen/settings.json`
 - dsh: `~/.dsh/settings.yaml` (configuration), `~/.dsh/.credentials.yaml` (credential store), `~/.dsh/.env` (global env)
 

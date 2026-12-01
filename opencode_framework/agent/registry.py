@@ -89,12 +89,28 @@ class InstallSpec:
     Exactly one of devcontainer_feature / dockerfile_snippet is set for
     the tools known today; both None means the binary is expected in the
     base image already.
+
+    Attributes:
+        devcontainer_feature: devcontainer feature reference of the
+            current install mechanism (""-less form
+            ``ghcr.io/<owner>/<repo>/<feature>:<major>``).
+        feature_version_env: env var interpolated into the feature's
+            version pin (``${localEnv:<var>:latest}``).
+        dockerfile_snippet: Dockerfile lines installing the binary (for
+            tools without a devcontainer feature).
+        build_args: Dockerfile build args feeding the snippet.
+        legacy_devcontainer_features: feature keys rendered by older
+            framework versions. ``reconcile_agent_install`` swaps them
+            for ``devcontainer_feature`` so migrations propagate via
+            ``reconfigure`` alone (the optional-feature reconcilers
+            never touch the agent install entry).
     """
 
     devcontainer_feature: Optional[str]
     feature_version_env: Optional[str]
     dockerfile_snippet: Optional[str]
     build_args: Tuple[str, ...]
+    legacy_devcontainer_features: Tuple[str, ...] = ()
 
     @property
     def kind(self) -> Literal["feature", "dockerfile", "both", "none"]:
@@ -132,6 +148,27 @@ class ToolSpec:
     context_files: Tuple[str, ...]
     auth_base: Literal["data_home", "home"] = "data_home"
     acp: AcpSpec = AcpSpec(args=(), unsupported_remediation="")
+    # Args appended after the binary for a bare interactive launch (no
+    # user args after `--`). Empty for tools whose plain invocation
+    # needs no flags; opencode (v2) runs --standalone so an ephemeral
+    # sandbox gets a private server that dies with the client instead
+    # of attaching to a shared background service.
+    tui_args: Tuple[str, ...] = ()
+    # Exact managed compose environment lines rendered by older
+    # framework versions (e.g. the removed OPENCODE_TUI_CONFIG entry).
+    # The compose reconciler strips them and re-injects missing current
+    # agent env lines, so migrations propagate via reconfigure alone.
+    legacy_env_lines: Tuple[str, ...] = ()
+    # Whether the tool's host auth file is mirrored into the sandbox.
+    # False for opencode: v2 reads provider keys live from the
+    # environment and copies a legacy auth.json once into its sandbox
+    # credential store (persisting credentials there and outranking
+    # env-provided keys), so the framework pins the empty stub instead.
+    mirror_host_auth: bool = True
+    # Tool-native env vars whose .env values must parse as JSON objects
+    # (opencode drops the whole OPENCODE_CLI_CONFIG_CONTENT silently
+    # when it does not decode); launch warns on invalid values.
+    json_env_vars: Tuple[str, ...] = ()
 
 
 _OPENCODE_CONFIG_DIRNAME = ".opencode"
@@ -182,6 +219,13 @@ _OPENCODE_GLOBAL_DIR_MOUNT = (
     "${OCF_GLOBAL_CONFIG_PATH:-/dev/null}:"
     "${XDG_CONFIG_HOME:-/home/${REMOTE_USER}/.config}/opencode"
 )
+# Managed compose environment line rendered by pre-v2 framework
+# versions. v2 removed the OPENCODE_TUI_CONFIG input (terminal client
+# settings come from ~/.config/opencode/cli.json merged with
+# OPENCODE_CLI_CONFIG_CONTENT); the compose reconciler strips the line.
+_OPENCODE_LEGACY_TUI_ENV_LINE = _env_line(
+    "OPENCODE_TUI_CONFIG", "${OCF_REMOTE_FRAMEWORK_CONFIG_PATH}/opencode/tui.json"
+)
 _QWEN_GLOBAL_FILE_MOUNT = (
     "${OCF_GLOBAL_CONFIG_PATH:-/dev/null}:/opt/ocframework/global/qwen-settings.json"
 )
@@ -207,24 +251,17 @@ OPENCODE_TOOL_SPEC = ToolSpec(
         serve_args=("serve", "--hostname", "0.0.0.0", "--port", "4096"),
     ),
     install=InstallSpec(
-        devcontainer_feature=(
-            "ghcr.io/jsburckhardt/devcontainer-features/opencode:1.1.1"
-        ),
+        devcontainer_feature="ghcr.io/dzharikhin/devcontainer-features/opencode:1",
         feature_version_env="OCF_AGENT_VERSION",
         dockerfile_snippet=None,
         build_args=(),
+        legacy_devcontainer_features=(
+            "ghcr.io/jsburckhardt/devcontainer-features/opencode:1.1.1",
+        ),
     ),
-    compose_env_fragment="\n".join(
-        [
-            _env_line(
-                "OPENCODE_CONFIG",
-                "${OCF_REMOTE_FRAMEWORK_CONFIG_PATH}/opencode/config.json",
-            ),
-            _env_line(
-                "OPENCODE_TUI_CONFIG",
-                "${OCF_REMOTE_FRAMEWORK_CONFIG_PATH}/opencode/tui.json",
-            ),
-        ]
+    compose_env_fragment=_env_line(
+        "OPENCODE_CONFIG",
+        "${OCF_REMOTE_FRAMEWORK_CONFIG_PATH}/opencode/config.json",
     ),
     compose_mount_fragment="\n".join(
         [
@@ -237,7 +274,15 @@ OPENCODE_TOOL_SPEC = ToolSpec(
     env_template_fragment=(
         "OCF_AGENT_TOOL=opencode\n"
         "OCF_GLOBAL_CONFIG_PATH={{OCF_GLOBAL_CONFIG_PATH}}\n"
-        "OCF_GLOBAL_AUTH_PATH={{OCF_GLOBAL_AUTH_PATH}}"
+        "OCF_GLOBAL_AUTH_PATH={{OCF_GLOBAL_AUTH_PATH}}\n"
+        "# Terminal UI (TUI) settings for the opencode CLI as single-line\n"
+        "# JSON, merged over ~/.config/opencode/cli.json (objects merge,\n"
+        "# arrays and scalars replace). Keys and schema:\n"
+        "# https://opencode.ai/v2/cli.json (theme, mouse, keybinds,\n"
+        "# attention, ...). Keep the value on one line and avoid '$'\n"
+        "# characters (.env interpolation applies). Uncomment to tweak\n"
+        "# the TUI:\n"
+        '# OPENCODE_CLI_CONFIG_CONTENT={"mouse":false}\n'
     ),
     framework_config_subdir="opencode",
     global_config_base="config_root",
@@ -248,6 +293,10 @@ OPENCODE_TOOL_SPEC = ToolSpec(
     stub_relpath=("opencode", "stubs", "stub-auth.json"),
     context_files=("AGENTS.md",),
     acp=AcpSpec(args=("acp",), unsupported_remediation=""),
+    tui_args=("--standalone",),
+    legacy_env_lines=(_OPENCODE_LEGACY_TUI_ENV_LINE,),
+    mirror_host_auth=False,
+    json_env_vars=("OPENCODE_CLI_CONFIG_CONTENT",),
 )
 
 QWEN_TOOL_SPEC = ToolSpec(

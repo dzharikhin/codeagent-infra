@@ -108,10 +108,15 @@ All commands require a valid framework repository (installed via
   the image when the cached reference is missing; `--force` also deletes
   the cache and container. A dirty config worktree (`runtime_data/`
   excluded, fail-open on git errors) is a hard error unless `--allow-dirty`.
+  A bare interactive opencode launch appends `--standalone` (v2: a private
+  server that dies with the client; `ToolSpec.tui_args`, skipped when the
+  user passes args after `--`).
 - `ocframework reconfigure [--tool <t>] [--same]` — reconcile features/env
-  (host mirror paths, `GRADLE_OPTS`), re-render the Dockerfile-generating
-  `initializeCommand` from current framework code (migrating legacy keys
-  such as `docker-in-docker:2`), rebuild the image only when necessary
+  (host mirror paths, `GRADLE_OPTS`, the v2 auth-stub pin), re-render the
+  Dockerfile-generating `initializeCommand` from current framework code
+  (migrating legacy keys such as `docker-in-docker:2`, swapping legacy
+  agent install feature keys and stripping legacy agent env lines like
+  the pre-v2 `OPENCODE_TUI_CONFIG`), rebuild the image only when necessary
   (devcontainer.json changed during the reconcile, or the cached image is
   missing; runtime-only changes — ports, `.env`, compose — keep the image,
   decision in `_image_rebuild_reason`), update the cache on rebuild,
@@ -174,7 +179,7 @@ tool-specific ones must be prefixed.
 | sandbox | `OCF_IMAGE_ID`, `OCF_LOCAL_FRAMEWORK_PATH`, `OCF_LOCAL_PROJECTS_DIR`, `OCF_LOCAL_REPO_ROOT`, `OCF_REMOTE_FRAMEWORK_CONFIG_PATH`, `OCF_SESSION_SUFFIX`, `OCF_NPMRC_PATH`, `OCF_M2_SETTINGS_PATH`, `OCF_GITCONFIG_PATH`, `OCF_SSH_DIR_PATH`, `OCF_SSH_AGENT_DIR` |
 | agent tool | `OCF_AGENT_TOOL`, `OCF_AGENT_VERSION` |
 | agent layers | `OCF_GLOBAL_CONFIG_PATH` (dir for opencode, file for qwen/dsh), `OCF_GLOBAL_AUTH_PATH` (opencode, dsh) |
-| agent defaults via env | `OCF_MAIN_MODEL`, `OCF_BUILD_MODEL`, `OCF_SMALL_MODEL`, `OCF_PLAN_MAX_BEFORE_RESPONSE_STEPS`, `OCF_BUILD_MAX_BEFORE_RESPONSE_STEPS` |
+| agent defaults via env | `OCF_MAIN_MODEL`, `OCF_BUILD_MODEL`, `OCF_SMALL_MODEL` |
 | tool-native (agent's own contract, never OCF-prefixed) | `OPENCODE_*`, `QWEN_*`, `DSH_*`, `DEEPSEEK_API_KEY`, `DEEPSEEK_SEARCH_BASE_URL` |
 | feature defaults (feature's own client contract, framework-managed) | `GRADLE_OPTS` (pinned to `-Dorg.gradle.daemon=false` in `.env` when the gradle feature is selected), `DOCKER_HOST` (pinned to `unix:///var/run/docker.sock` as a managed compose `environment:` entry when the docker feature is selected — never in `.env`, where it would leak into the build phase) |
 
@@ -228,10 +233,19 @@ tool-specific ones must be prefixed.
 Read-only mounts:
 - Framework repository, `framework-config/`,
   `framework-nuts-and-bolts/{common,<tool>}/`.
-- Global layer: opencode — global config dir (`~/.config/opencode`) + auth
-  file; qwen — `~/.qwen/settings.json`; dsh — `~/.dsh/settings.yaml` +
+- Global layer: opencode — global config dir (`~/.config/opencode`); the
+  `auth.json` mount is always the framework's empty stub, never the host
+  file (v2 imports a real one once into its sandbox credential store,
+  which would both persist credentials and outrank env-provided keys;
+  credentials are env-only and `integration.connect` is denied in the
+  framework config, so provider logins from inside the sandbox fail);
+  qwen — `~/.qwen/settings.json`; dsh — `~/.dsh/settings.yaml` +
   `~/.dsh/.credentials.yaml` (global if present, else framework stubs /
   `/dev/null`).
+- External framework plugins: the opencode `ocf-cost-guard` plugin lives
+  in its own repo (github:dzharikhin/ocf-cost-guard-plugin) and is
+  tag-pinned by the framework `config.json` (a git spec OpenCode 2
+  installs into its package cache; bump the pin to upgrade).
 - Host `~/.npmrc` (every tool), `~/.m2/settings.xml` (maven feature),
   `~/.gitconfig` (every tool), `~/.ssh` file allowlist (ssh feature;
   one read-only line per allowlisted file, never the whole directory —
@@ -242,9 +256,11 @@ Read-write mounts:
 - `<config_dir>/runtime_data/`.
 - Project source repository (including `.qwen/` for qwen).
 
-qwen and dsh authenticate via the env layer (`DASHSCOPE_API_KEY` /
-`OPENAI_API_KEY` + `OPENAI_BASE_URL`; `DEEPSEEK_API_KEY` and friends);
-dsh's credentials store must be owner-only (mode 0600) and `DSH_HOME` sits
+All tools authenticate via the env layer (opencode: provider env keys,
+e.g. `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`/`OPENAI_BASE_URL`, `ZAI_TOKEN`;
+qwen: `DASHSCOPE_API_KEY` or `OPENAI_API_KEY` + `OPENAI_BASE_URL`; dsh:
+`DEEPSEEK_API_KEY` and friends); dsh's credentials store must be
+owner-only (mode 0600) and `DSH_HOME` sits
 inside the read-write `runtime_data` home so profiles/sessions persist.
 
 ### Docker Feature (podman engine, two modes)

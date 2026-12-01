@@ -550,6 +550,47 @@ class DevcontainerGenerator(FileGenerator):
         return detected
 
     @classmethod
+    def reconcile_agent_install(cls, devcontainer: dict, spec: ToolSpec) -> bool:
+        """Reconcile the agent tool's devcontainer feature entry.
+
+        The optional-feature delta above never touches the agent install
+        entry, so a tool that moved to a different feature (opencode:
+        the jsburckhardt v1-era feature → the OCF feature resolving the
+        v2 line) keeps pulling the old one until it is swapped
+        explicitly. Legacy keys listed in
+        ``InstallSpec.legacy_devcontainer_features`` are removed and the
+        current key is added with the standard version pin when absent;
+        an existing current entry is left untouched so user-edited
+        options survive.
+
+        Args:
+            devcontainer: Parsed devcontainer.json content (mutated)
+            spec: Tool spec providing the install mechanism
+
+        Returns:
+            True when a legacy key was removed or the current key added.
+        """
+        install = spec.install
+        if not install.devcontainer_feature:
+            return False
+        raw_features = devcontainer.setdefault("features", {})
+        features = raw_features if isinstance(raw_features, dict) else {}
+        if raw_features is not features:
+            devcontainer["features"] = features
+        changed = False
+        for legacy in install.legacy_devcontainer_features:
+            if legacy in features:
+                del features[legacy]
+                changed = True
+        if install.devcontainer_feature not in features:
+            version_env = install.feature_version_env or "OCF_AGENT_VERSION"
+            features[install.devcontainer_feature] = {
+                "version": f"${{localEnv:{version_env}:latest}}"
+            }
+            changed = True
+        return changed
+
+    @classmethod
     def migrate_legacy_dind(
         cls, devcontainer: dict, active_features: List[str]
     ) -> bool:

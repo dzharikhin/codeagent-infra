@@ -90,11 +90,35 @@ class TestOpencodeSpec:
         install = OPENCODE_TOOL_SPEC.install
         assert (
             install.devcontainer_feature
-            == "ghcr.io/jsburckhardt/devcontainer-features/opencode:1.1.1"
+            == "ghcr.io/dzharikhin/devcontainer-features/opencode:1"
         )
         assert install.feature_version_env == "OCF_AGENT_VERSION"
         assert install.dockerfile_snippet is None
         assert install.build_args == ()
+
+    def test_install_lists_legacy_feature_keys(self):
+        install = OPENCODE_TOOL_SPEC.install
+        assert install.legacy_devcontainer_features == (
+            "ghcr.io/jsburckhardt/devcontainer-features/opencode:1.1.1",
+        )
+
+    def test_bare_launch_uses_standalone(self):
+        assert OPENCODE_TOOL_SPEC.tui_args == ("--standalone",)
+
+    def test_opencode_does_not_mirror_host_auth(self):
+        assert OPENCODE_TOOL_SPEC.mirror_host_auth is False
+
+    def test_qwen_and_dsh_mirror_host_auth_by_default(self):
+        assert QWEN_TOOL_SPEC.mirror_host_auth is True
+        assert DSH_TOOL_SPEC.mirror_host_auth is True
+
+    def test_opencode_json_env_vars(self):
+        assert OPENCODE_TOOL_SPEC.json_env_vars == ("OPENCODE_CLI_CONFIG_CONTENT",)
+
+    def test_default_tui_args_and_legacy_env_lines(self):
+        for spec in (QWEN_TOOL_SPEC, DSH_TOOL_SPEC):
+            assert spec.tui_args == ()
+            assert spec.legacy_env_lines == ()
 
     def test_global_layer_shape(self):
         assert OPENCODE_TOOL_SPEC.global_config_base == "config_root"
@@ -235,12 +259,28 @@ class TestDshSpec:
 class TestComposeEnvFragment:
     """Tests for the {{AGENT_ENV}} fragment content."""
 
-    def test_opencode_fragment_sets_config_vars(self):
+    def test_opencode_fragment_sets_config_var(self):
         fragment = OPENCODE_TOOL_SPEC.compose_env_fragment
-        assert "OPENCODE_CONFIG=" in fragment
-        assert "OPENCODE_TUI_CONFIG=" in fragment
-        assert "/opencode/config.json" in fragment
-        assert "/opencode/tui.json" in fragment
+        assert fragment == (
+            "      - OPENCODE_CONFIG="
+            "${OCF_REMOTE_FRAMEWORK_CONFIG_PATH}/opencode/config.json"
+        )
+
+    def test_opencode_fragment_has_no_step_limits(self):
+        """The v1-era per-agent step limits are gone: no env plumbing for
+        them remains (v2 default: no step limit)."""
+        fragment = OPENCODE_TOOL_SPEC.compose_env_fragment
+        assert "MAX_BEFORE_RESPONSE_STEPS" not in fragment
+
+    def test_opencode_fragment_has_no_tui_config(self):
+        assert "OPENCODE_TUI_CONFIG=" not in OPENCODE_TOOL_SPEC.compose_env_fragment
+
+    def test_opencode_legacy_env_line_is_the_tui_entry(self):
+        (legacy,) = OPENCODE_TOOL_SPEC.legacy_env_lines
+        assert legacy == (
+            "      - OPENCODE_TUI_CONFIG="
+            "${OCF_REMOTE_FRAMEWORK_CONFIG_PATH}/opencode/tui.json"
+        )
 
     def test_qwen_fragment_sets_system_defaults_path(self):
         fragment = QWEN_TOOL_SPEC.compose_env_fragment
@@ -305,6 +345,14 @@ class TestEnvTemplateFragment:
         assert "OCF_AGENT_TOOL=opencode" in fragment
         assert "OCF_GLOBAL_CONFIG_PATH={{OCF_GLOBAL_CONFIG_PATH}}" in fragment
         assert "OCF_GLOBAL_AUTH_PATH={{OCF_GLOBAL_AUTH_PATH}}" in fragment
+
+    def test_opencode_fragment_has_commented_cli_config_example(self):
+        fragment = OPENCODE_TOOL_SPEC.env_template_fragment
+        assert '# OPENCODE_CLI_CONFIG_CONTENT={"mouse":false}' in fragment
+        assert "https://opencode.ai/v2/cli.json" in fragment
+        # The example must stay commented out: v2 defaults apply unless
+        # the user opts in.
+        assert "\nOPENCODE_CLI_CONFIG_CONTENT=" not in fragment
 
     def test_qwen_fragment_declares_tool_and_path_without_auth(self):
         fragment = QWEN_TOOL_SPEC.env_template_fragment

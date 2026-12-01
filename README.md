@@ -221,6 +221,23 @@ ssh-add -l
 
 A stale socket file (agent killed without `-k`) is cleaned automatically by the next `ocframework launch`.
 
+### Credentials (opencode)
+
+The sandbox never stores credentials. OpenCode 2 reads provider API keys straight from the environment at call time, so they travel through the framework's env layers: your host `~/.config/opencode/.env` (merged first at launch), the project's `.opencode/.env`, or `launch -e`. Nothing is written to disk inside the sandbox.
+
+The read-only `~/.local/share/opencode/auth.json` in the container is the framework's **empty stub**. OpenCode 2 would copy a real `auth.json` once into its sandbox credential store (which then also outranks env-provided keys), so the framework deliberately never mirrors your host file. As a consequence, connecting a provider from inside the sandbox fails by design (an `integration.connect` deny in the framework config): authenticate on the host and pass keys via the env layer. OAuth/subscription logins are therefore not available inside the sandbox; API-key providers are.
+
+### OpenCode 2 Migration
+
+The framework targets OpenCode 2. The agent is installed by the `ghcr.io/dzharikhin/devcontainer-features/opencode` feature, whose `latest` resolves to the newest v2 release via the official update endpoint — GitHub's own `latest` release still marks the v1 line, so pinning `OCF_AGENT_VERSION` to a `1.x` value in `.env` is rejected with a warning at `reconfigure`.
+
+Existing v1-era harnesses migrate in place:
+
+```sh
+ocframework reconfigure --tool opencode
+```
+
+This swaps the old devcontainer feature key (jsburckhardt), rebuilds the image, pins `OCF_GLOBAL_AUTH_PATH` to the empty stub (before OpenCode 2's first start, so the credential import is a no-op) and removes the dead `OPENCODE_TUI_CONFIG` line. The v1-era per-agent step limits (`*_MAX_BEFORE_RESPONSE_STEPS`) are gone — v2 runs agents without a step limit. Terminal UI settings moved to `OPENCODE_CLI_CONFIG_CONTENT` in `.env` (see the commented example there), and a bare `ocframework launch` runs the TUI with `--standalone` — a private server that dies with the container, instead of attaching to a shared background service.
 ### Debug Configuration
 
 ```sh
@@ -259,7 +276,8 @@ ocframework
 ```
 
 Both print version info, framework repo path, and the global config/auth
-status for every supported tool: opencode config dir + `auth.json`, qwen
+status for every supported tool: opencode config dir + `auth.json` (host-side
+detection only — the sandbox always uses the framework stub), qwen
 `~/.qwen/settings.json`, dsh `~/.dsh/settings.yaml` + `~/.dsh/.credentials.yaml`
 (found/path, or expected path when missing).
 
@@ -275,8 +293,8 @@ docker rm -f ocf_$(basename "$(pwd)")_<tool>
 ### Run a Headless Server (Serve)
 
 You can run the OpenCode server inside the container so that external clients
-(the TUI via `opencode attach`, the SDK, IDE plugins, or the web UI) can connect
-to it. This combines the `serve` subcommand with port mappings.
+(the TUI, the SDK, IDE plugins, or the web UI) can connect to it. This
+combines the `serve` subcommand with port mappings.
 
 1. **Configure a port mapping.** During `ocframework init`, or interactively via
    `ocframework reconfigure`, add a mapping such as `4096:4096`. Existing
@@ -297,11 +315,11 @@ to it. This combines the `serve` subcommand with port mappings.
 3. **Connect a client** to the mapped port, e.g.:
 
    ```sh
-   opencode attach http://localhost:4096
+   opencode --server http://localhost:4096
    ```
 
-Set `OPENCODE_SERVER_PASSWORD` (and optionally `OPENCODE_SERVER_USERNAME`) in
-`.opencode/.env` to enable HTTP basic auth on the server.
+Set `OPENCODE_SERVER_PASSWORD` in `.opencode/.env` to enable HTTP basic auth
+on the server (on OpenCode 2 the username is fixed to `opencode`).
 
 The `--server` shorthand wraps the per-tool serve command and publishes the
 tool's container port (opencode 4096, qwen Web Shell 4170, dsh Web UI 3080).
