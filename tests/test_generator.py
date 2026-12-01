@@ -453,12 +453,12 @@ class TestOpenCodeFeature:
             (tmp_path / ".opencode" / "devcontainer.json").read_text()
         )
         assert (
-            "ghcr.io/jsburckhardt/devcontainer-features/opencode:1.1.1"
+            "ghcr.io/dzharikhin/devcontainer-features/opencode:1"
             in dc_content["features"]
         )
 
         feature = dc_content["features"][
-            "ghcr.io/jsburckhardt/devcontainer-features/opencode:1.1.1"
+            "ghcr.io/dzharikhin/devcontainer-features/opencode:1"
         ]
         assert "version" in feature
         assert "OCF_AGENT_VERSION" in feature["version"]
@@ -615,7 +615,7 @@ class TestReadmeToolSections:
         assert "opencode models" in readme
         assert "OPENCODE_SERVER_PASSWORD" in readme
         assert "container port 4096" in readme
-        assert "ghcr.io/jsburckhardt/devcontainer-features/opencode" in readme
+        assert "ghcr.io/dzharikhin/devcontainer-features/opencode" in readme
         assert "- OpenCode docs: https://opencode.ai" in readme
         # {{LAUNCH_COMMAND}} inside the tool serve section is resolved
         assert "ocframework launch --server" in readme
@@ -1161,6 +1161,57 @@ class TestDshConfigGeneration:
 
         compose_content = (opencode_dir / "docker-compose.yaml").read_text()
         assert 'command: ""' in compose_content
+
+
+class TestOpenCodeAuthStubAlways:
+    """opencode (v2) never mirrors the host auth.json (it would be
+    imported once into the sandbox credential store), so the generated
+    .env always pins the framework stub."""
+
+    def test_stub_pinned_even_when_host_auth_exists(self, tmp_path: Path, monkeypatch):
+        from opencode_framework.agent.layers import GlobalLayer
+        from opencode_framework.generators import config_files
+
+        monkeypatch.delenv("SUDO_USER", raising=False)
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        framework_repo = tmp_path / "framework"
+        stub = framework_repo / "framework-config" / "opencode" / "stubs"
+        stub.mkdir(parents=True)
+        (stub / "stub-auth.json").write_text("{}\n")
+        host_auth = tmp_path / "host-auth.json"
+        host_auth.write_text("{}\n")
+
+        monkeypatch.setattr(
+            config_files,
+            "discover_global_layer",
+            lambda spec, framework_repo_path=None: GlobalLayer(
+                global_found=False,
+                global_path=None,
+                auth_found=True,
+                auth_path=str(host_auth),
+                stub_path=str(stub / "stub-auth.json"),
+            ),
+        )
+
+        opencode_dir = tmp_path / ".opencode"
+        opencode_dir.mkdir()
+        ctx = _make_generation_context(
+            tmp_path,
+            config_dir=opencode_dir,
+            agent_tool="opencode",
+            global_settings=_make_global_settings(
+                framework_repo_path=str(framework_repo)
+            ),
+        )
+
+        ConfigFilesGenerator().generate(ctx)
+
+        env_content = (opencode_dir / ".env").read_text()
+        assert (
+            "OCF_GLOBAL_AUTH_PATH=${OCF_LOCAL_FRAMEWORK_PATH}/"
+            "framework-config/opencode/stubs/stub-auth.json" in env_content
+        )
+        assert str(host_auth) not in env_content
 
 
 class TestAuthStubPermissions:

@@ -190,6 +190,5 @@ class TestGeneratedConfig:
         result = json.loads((tmp_path / ".opencode" / "devcontainer.json").read_text())
 
         assert (
-            "ghcr.io/jsburckhardt/devcontainer-features/opencode:1.1.1"
-            in result["features"]
+            "ghcr.io/dzharikhin/devcontainer-features/opencode:1" in result["features"]
         )

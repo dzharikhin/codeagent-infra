@@ -6,6 +6,7 @@ from typing import List
 
 import pytest
 
+from opencode_framework.agent.registry import OPENCODE_TOOL_SPEC, get_tool_spec
 from opencode_framework.config import ssh_dir_candidates
 from opencode_framework.generators.templates import (
     DOCKER_ENV_COMMENT,
@@ -1154,6 +1155,9 @@ class TestUpdateFeatures:
                 )
             ),
         }
+        DevcontainerGenerator._add_agent_install(
+            dc, dc["features"], get_tool_spec("opencode")
+        )
         DevcontainerGenerator._add_optional_features(
             dc["features"], features_list, java_build_tools=java_build_tools
         )
@@ -1761,6 +1765,156 @@ class TestMigrateLegacyDind:
         assert dev["features"] == {}
 
 
+class TestReconcileAgentInstall:
+    """Tests for DevcontainerGenerator.reconcile_agent_install."""
+
+    CURRENT = OPENCODE_TOOL_SPEC.install.devcontainer_feature
+    LEGACY = OPENCODE_TOOL_SPEC.install.legacy_devcontainer_features[0]
+
+    def test_noop_without_legacy_key_and_current_present(self):
+        """A current harness is left untouched (options preserved)."""
+        dev = {
+            "features": {
+                self.CURRENT: {"version": "${localEnv:OCF_AGENT_VERSION:latest}"}
+            }
+        }
+        assert (
+            DevcontainerGenerator.reconcile_agent_install(
+                dev, get_tool_spec("opencode")
+            )
+            is False
+        )
+        assert dev["features"][self.CURRENT] == {
+            "version": "${localEnv:OCF_AGENT_VERSION:latest}"
+        }
+
+    def test_preserves_user_edited_current_entry(self):
+        """A hand-edited current entry survives (only the key presence
+        is reconciled, not its options)."""
+        dev = {"features": {self.CURRENT: {"version": "2.4.2"}}}
+        assert (
+            DevcontainerGenerator.reconcile_agent_install(
+                dev, get_tool_spec("opencode")
+            )
+            is False
+        )
+        assert dev["features"][self.CURRENT] == {"version": "2.4.2"}
+
+    def test_swaps_legacy_key_for_current(self):
+        """The legacy key is removed and the current key added with the
+        standard version pin."""
+        dev = {"features": {self.LEGACY: {"version": "1.19.5"}}}
+        assert (
+            DevcontainerGenerator.reconcile_agent_install(
+                dev, get_tool_spec("opencode")
+            )
+            is True
+        )
+        assert self.LEGACY not in dev["features"]
+        assert dev["features"][self.CURRENT] == {
+            "version": "${localEnv:OCF_AGENT_VERSION:latest}"
+        }
+
+    def test_adds_current_key_when_absent(self):
+        """A harness without any agent install entry gains the current
+        key (feature-only seeds, hand-edited files)."""
+        dev = {"features": {"ghcr.io/devcontainers/features/git:1": {}}}
+        assert (
+            DevcontainerGenerator.reconcile_agent_install(
+                dev, get_tool_spec("opencode")
+            )
+            is True
+        )
+        assert dev["features"]["ghcr.io/devcontainers/features/git:1"] == {}
+        assert dev["features"][self.CURRENT] == {
+            "version": "${localEnv:OCF_AGENT_VERSION:latest}"
+        }
+
+    def test_noop_for_dockerfile_installed_tools(self):
+        """qwen/dsh install via Dockerfile snippets: nothing to do."""
+        for tool in ("qwen", "dsh"):
+            dev = {"features": {}}
+            assert (
+                DevcontainerGenerator.reconcile_agent_install(dev, get_tool_spec(tool))
+                is False
+            )
+            assert dev == {"features": {}}
+
+
+class TestRebuildAgentEnvLines:
+    """rebuild_features strips legacy agent env lines and restores
+    missing current ones (the v2 migration path)."""
+
+    REPO = "repo"
+
+    def _rebuild(self, text: str) -> str:
+        return ComposeGenerator.rebuild_features(
+            text, self.REPO, [], agent_tool="opencode"
+        )
+
+    def test_strips_legacy_tui_config_line(self):
+        """The dead OPENCODE_TUI_CONFIG entry is removed."""
+        text = TemplateHandler.render_compose_template(
+            self.REPO, [], agent_tool="opencode"
+        )
+        legacy = OPENCODE_TOOL_SPEC.legacy_env_lines[0]
+        text = text.replace(
+            "      - OCF_LOCAL_REPO_ROOT=", f"{legacy}\n      - OCF_LOCAL_REPO_ROOT="
+        )
+        out = self._rebuild(text)
+        assert legacy not in out
+
+    def test_restores_missing_agent_env_lines(self):
+        """A harness missing a managed agent env entry (e.g. a v1-era
+        file without OPENCODE_CONFIG) regains it before the
+        OCF_LOCAL_REPO_ROOT line, matching a fresh render."""
+        fresh = TemplateHandler.render_compose_template(
+            self.REPO, [], agent_tool="opencode"
+        )
+        stale = fresh.replace(
+            "      - OPENCODE_CONFIG=${OCF_REMOTE_FRAMEWORK_CONFIG_PATH}"
+            "/opencode/config.json\n",
+            "",
+        )
+        stale = stale.replace(
+            "      - OCF_LOCAL_REPO_ROOT=",
+            "      - CUSTOM_FLAG=keepme\n      - OCF_LOCAL_REPO_ROOT=",
+        )
+        out = self._rebuild(stale)
+        assert "      - CUSTOM_FLAG=keepme\n" in out
+        assert "      - OPENCODE_CONFIG=" in out
+        assert self._rebuild(out) == out
+        # The restored line sits before OCF_LOCAL_REPO_ROOT (fresh
+        # render order).
+        assert out.index("      - OPENCODE_CONFIG=") < out.index(
+            "      - OCF_LOCAL_REPO_ROOT="
+        )
+
+    def test_never_rewrites_existing_agent_env_lines(self):
+        """An existing (hand-edited) agent env entry survives as-is."""
+        fresh = TemplateHandler.render_compose_template(
+            self.REPO, [], agent_tool="opencode"
+        )
+        edited = fresh.replace(
+            "      - OPENCODE_CONFIG=${OCF_REMOTE_FRAMEWORK_CONFIG_PATH}"
+            "/opencode/config.json",
+            "      - OPENCODE_CONFIG=/custom/config.json",
+        )
+        out = self._rebuild(edited)
+        assert "      - OPENCODE_CONFIG=/custom/config.json" in out
+
+    def test_fresh_render_is_reconcile_clean(self):
+        """A fresh render survives the reconciler byte for byte."""
+        for optional in ([], ["python"]):
+            fresh = TemplateHandler.render_compose_template(
+                self.REPO, optional, agent_tool="opencode"
+            )
+            out = ComposeGenerator.rebuild_features(
+                fresh, self.REPO, optional, agent_tool="opencode"
+            )
+            assert out == fresh
+
+
 class TestPromptJavaBuildTools:
     """Unit tests for _prompt_java_build_tools."""
 
@@ -1894,6 +2048,164 @@ class TestParsePortMappings:
 
     def test_protocol_suffix_preserved(self):
         assert features.parse_port_mappings("8443:443/tcp") == ["8443:443/tcp"]
+
+
+class TestReconcileAuthStub:
+    """reconcile_env_for_features pins OCF_GLOBAL_AUTH_PATH to the stub
+    for non-mirroring tools (opencode v2)."""
+
+    def _seed_framework(self, tmp_path: Path) -> Path:
+        framework = tmp_path / "framework"
+        stub = framework / "framework-config" / "opencode" / "stubs"
+        stub.mkdir(parents=True)
+        (stub / "stub-auth.json").write_text("{}\n")
+        return framework
+
+    def _seed_env(self, tmp_path: Path, framework: Path, auth: str) -> Path:
+        env_path = tmp_path / ".env"
+        env_path.write_text(
+            "OCF_LOCAL_FRAMEWORK_PATH="
+            f"{framework}\n"
+            "OCF_AGENT_TOOL=opencode\n"
+            "OCF_GLOBAL_CONFIG_PATH=/home/alice/.config/opencode\n"
+            f"OCF_GLOBAL_AUTH_PATH={auth}\n"
+        )
+        return env_path
+
+    def _hosts(self, monkeypatch) -> None:
+        monkeypatch.setattr(features, "host_npmrc_path", lambda: "")
+        monkeypatch.setattr(features, "host_m2_settings_path", lambda _: "")
+        monkeypatch.setattr(features, "host_gitconfig_path", lambda: "")
+        monkeypatch.setattr(features, "host_ssh_dir_path", lambda _: "")
+
+    def test_opencode_pin_rewrites_host_auth_path(self, tmp_path: Path, monkeypatch):
+        """A mirrored host auth.json is repinned to the stub."""
+        self._hosts(monkeypatch)
+        framework = self._seed_framework(tmp_path)
+        env_path = self._seed_env(
+            tmp_path, framework, "/home/alice/.local/share/opencode/auth.json"
+        )
+
+        assert (
+            features.reconcile_env_for_features(env_path, [], agent_tool="opencode")
+            is True
+        )
+        content = env_path.read_text()
+        assert (
+            "OCF_GLOBAL_AUTH_PATH="
+            "${OCF_LOCAL_FRAMEWORK_PATH}/framework-config" in content
+        )
+        assert "/home/alice/.local/share/opencode/auth.json" not in content
+
+    def test_opencode_pin_inserts_when_missing(self, tmp_path: Path, monkeypatch):
+        self._hosts(monkeypatch)
+        framework = self._seed_framework(tmp_path)
+        env_path = tmp_path / ".env"
+        env_path.write_text(
+            f"OCF_LOCAL_FRAMEWORK_PATH={framework}\n"
+            "OCF_AGENT_TOOL=opencode\n"
+            "OCF_GLOBAL_CONFIG_PATH=/home/alice/.config/opencode\n"
+        )
+
+        assert (
+            features.reconcile_env_for_features(env_path, [], agent_tool="opencode")
+            is True
+        )
+        assert "OCF_GLOBAL_AUTH_PATH=${OCF_LOCAL_FRAMEWORK_PATH}/framework-config" in (
+            env_path.read_text()
+        )
+
+    def test_opencode_pin_noop_without_stub(self, tmp_path: Path, monkeypatch):
+        """No resolvable stub (framework path missing): line untouched."""
+        self._hosts(monkeypatch)
+        env_path = self._seed_env(tmp_path, tmp_path / "framework", "/host/auth.json")
+
+        # Mirror-key insertion may change the file; the auth line itself
+        # must stay untouched when no stub is resolvable.
+        features.reconcile_env_for_features(env_path, [], agent_tool="opencode")
+        assert "OCF_GLOBAL_AUTH_PATH=/host/auth.json" in env_path.read_text()
+
+    def test_dsh_auth_path_untouched(self, tmp_path: Path, monkeypatch):
+        """Mirroring tools keep their credentials value."""
+        self._hosts(monkeypatch)
+        framework = self._seed_framework(tmp_path)
+        env_path = self._seed_env(
+            tmp_path, framework, "/home/alice/.dsh/.credentials.yaml"
+        )
+
+        features.reconcile_env_for_features(env_path, [], agent_tool="dsh")
+        assert (
+            "OCF_GLOBAL_AUTH_PATH=/home/alice/.dsh/.credentials.yaml"
+            in env_path.read_text()
+        )
+
+
+class TestAgentVersionPinWarning:
+    """update_features warns when OCF_AGENT_VERSION pins the v1 line."""
+
+    def test_warns_on_v1_pin(self, tmp_path: Path, monkeypatch, capsys):
+        monkeypatch.setattr(features, "is_interactive", lambda: True)
+        monkeypatch.setattr(
+            features,
+            "prompt_feature_changes",
+            lambda cur, jbt, ssh=None: (list(cur), list(jbt or []), []),
+        )
+        monkeypatch.setattr(features, "prompt_port_mappings", lambda cur=None: [])
+        opencode_dir = tmp_path / ".opencode"
+        opencode_dir.mkdir()
+        dc = {
+            "features": {},
+            "initializeCommand": DevcontainerGenerator._build_dockerfile_initializer(
+                "opencode", []
+            ),
+        }
+        DevcontainerGenerator._add_agent_install(
+            dc, dc["features"], get_tool_spec("opencode")
+        )
+        (opencode_dir / "devcontainer.json").write_text(json.dumps(dc, indent=2) + "\n")
+        (opencode_dir / "docker-compose.yaml").write_text(
+            TemplateHandler.render_compose_template(tmp_path.name, [])
+        )
+        (opencode_dir / ".env").write_text(
+            "OCF_LOCAL_FRAMEWORK_PATH=/opt/framework\nOCF_AGENT_VERSION=1.19.5\n"
+        )
+
+        features.update_features(opencode_dir, tmp_path.name, "opencode")
+
+        out = capsys.readouterr().out
+        assert "pinned to OpenCode 1.x (1.19.5)" in out
+
+    def test_no_warning_on_latest(self, tmp_path: Path, monkeypatch, capsys):
+        monkeypatch.setattr(features, "is_interactive", lambda: True)
+        monkeypatch.setattr(
+            features,
+            "prompt_feature_changes",
+            lambda cur, jbt, ssh=None: (list(cur), list(jbt or []), []),
+        )
+        monkeypatch.setattr(features, "prompt_port_mappings", lambda cur=None: [])
+        opencode_dir = tmp_path / ".opencode"
+        opencode_dir.mkdir()
+        dc = {
+            "features": {},
+            "initializeCommand": DevcontainerGenerator._build_dockerfile_initializer(
+                "opencode", []
+            ),
+        }
+        DevcontainerGenerator._add_agent_install(
+            dc, dc["features"], get_tool_spec("opencode")
+        )
+        (opencode_dir / "devcontainer.json").write_text(json.dumps(dc, indent=2) + "\n")
+        (opencode_dir / "docker-compose.yaml").write_text(
+            TemplateHandler.render_compose_template(tmp_path.name, [])
+        )
+        (opencode_dir / ".env").write_text(
+            "OCF_LOCAL_FRAMEWORK_PATH=/opt/framework\nOCF_AGENT_VERSION=latest\n"
+        )
+
+        features.update_features(opencode_dir, tmp_path.name, "opencode")
+
+        out = capsys.readouterr().out
+        assert "OpenCode 1.x" not in out
 
 
 class TestReconcileEnvForFeatures:

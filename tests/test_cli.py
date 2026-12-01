@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 import typer
 
+from opencode_framework.agent.registry import DSH_TOOL_SPEC, OPENCODE_TOOL_SPEC
 from opencode_framework.cli.app import (
     _build_image,
     _parse_image_name_from_build_json,
@@ -31,6 +32,52 @@ def run_cli(args: list[str] | None = None) -> subprocess.CompletedProcess:
         text=True,
         timeout=30,
     )
+
+
+class TestWarnJsonEnvVars:
+    """_warn_json_env_vars warns on OPENCODE_CLI_CONFIG_CONTENT values
+    that opencode would silently drop (not a JSON object)."""
+
+    def _app(self):
+        import importlib
+
+        return importlib.import_module("opencode_framework.cli.app")
+
+    def test_valid_json_object_is_silent(self, capsys):
+        app = self._app()
+        app._warn_json_env_vars(
+            {"OPENCODE_CLI_CONFIG_CONTENT": '{"mouse":false}'},
+            OPENCODE_TOOL_SPEC,
+        )
+        assert "Warning" not in capsys.readouterr().out
+
+    def test_invalid_json_warns(self, capsys):
+        app = self._app()
+        app._warn_json_env_vars(
+            {"OPENCODE_CLI_CONFIG_CONTENT": '{"mouse":false'},
+            OPENCODE_TOOL_SPEC,
+        )
+        out = capsys.readouterr().out
+        assert "OPENCODE_CLI_CONFIG_CONTENT does not parse as a JSON object" in out
+
+    def test_non_object_json_warns(self, capsys):
+        app = self._app()
+        app._warn_json_env_vars(
+            {"OPENCODE_CLI_CONFIG_CONTENT": '"mouse"'},
+            OPENCODE_TOOL_SPEC,
+        )
+        out = capsys.readouterr().out
+        assert "does not parse as a JSON object" in out
+
+    def test_unset_is_silent(self, capsys):
+        app = self._app()
+        app._warn_json_env_vars({}, OPENCODE_TOOL_SPEC)
+        assert "Warning" not in capsys.readouterr().out
+
+    def test_non_json_tool_is_silent(self, capsys):
+        app = self._app()
+        app._warn_json_env_vars({"DSH_HOME": "/x"}, DSH_TOOL_SPEC)
+        assert "Warning" not in capsys.readouterr().out
 
 
 class TestVersionOutput:
@@ -1092,7 +1139,12 @@ class TestLaunchServer:
         return app_module, captured
 
     def test_launch_without_server_uses_opencode_tui(self, tmp_path: Path, monkeypatch):
-        """Without --server, launch runs the opencode TUI (no --publish)."""
+        """Without --server, launch runs the opencode TUI (no --publish).
+
+        A bare TUI launch appends the spec's tui_args: opencode v2 runs
+        --standalone so the sandbox gets a private server that dies with
+        the container instead of a shared background service.
+        """
         self._setup_repo(tmp_path)
         app_module, captured = self._patch_launch_deps(monkeypatch, tmp_path)
 
@@ -1102,8 +1154,25 @@ class TestLaunchServer:
 
         assert result.exit_code == 0
         assert len(captured) == 1
-        assert captured[0][-1] == "opencode"
+        assert captured[0][-2:] == ["opencode", "--standalone"]
         assert "--publish" not in captured[0]
+
+    def test_launch_with_user_args_skips_tui_args(self, tmp_path: Path, monkeypatch):
+        """Args after `--` pass through untouched; no tui_args injection.
+
+        The user may be running a subcommand (serve, run, auth) whose
+        flag placement --standalone would corrupt.
+        """
+        self._setup_repo(tmp_path)
+        app_module, captured = self._patch_launch_deps(monkeypatch, tmp_path)
+
+        from typer.testing import CliRunner
+
+        result = CliRunner().invoke(app_module.app, ["launch", "--", "run", "x"])
+
+        assert result.exit_code == 0
+        assert captured[0][-3:] == ["opencode", "run", "x"]
+        assert "--standalone" not in captured[0]
 
     def test_launch_server_bare_picks_free_port(self, tmp_path: Path, monkeypatch):
         """Bare --server picks the first free port and runs opencode serve."""

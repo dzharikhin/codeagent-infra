@@ -129,11 +129,14 @@ class ComposeGenerator(FileGenerator):
         managed ports block, the host dotfile mirror mounts, the managed
         DOCKER_HOST environment entry, the ssh per-file mounts and the
         legacy whole-directory ~/.ssh mount, the managed ssh-agent socket
-        directory mount with its SSH_AUTH_SOCK entry, plus the legacy DinD
-        privileged line and ``/var/lib/docker`` volume) and re-injects
-        only those for the requested feature set.  All other lines
-        (environment, custom mounts, user-added security list entries,
-        user-added volumes) are preserved.
+        directory mount with its SSH_AUTH_SOCK entry, the tool's legacy
+        agent environment lines, plus the legacy DinD privileged line
+        and ``/var/lib/docker`` volume) and re-injects only those for the
+        requested feature set. Missing current agent environment entries
+        (``spec.compose_env_fragment``) are restored; existing ones are
+        never rewritten. All other lines (environment, custom mounts,
+        user-added security list entries, user-added volumes) are
+        preserved.
 
         The ssh-agent footprint is not feature-gated and is always
         re-injected (fixed host path via ``OCF_SSH_AGENT_DIR``), so
@@ -254,6 +257,7 @@ class ComposeGenerator(FileGenerator):
             f"  {managed_volume_name('docker', repo_name, spec.name)}:",
             *managed_volume_entries,
             *security_lines,
+            *spec.legacy_env_lines,
             DOCKER_HOST_ENV_LINE,
             SSH_AGENT_MOUNT_LINE,
             SSH_AGENT_SOCK_ENV_LINE,
@@ -340,6 +344,27 @@ class ComposeGenerator(FileGenerator):
         if has_docker:
             lines = ComposeGenerator._insert_after_line(
                 lines, "      - XDG_CACHE_HOME", DOCKER_HOST_ENV_LINE
+            )
+
+        # Managed agent environment entries: legacy lines (removed
+        # keys, e.g. the pre-v2 OPENCODE_TUI_CONFIG entry) were stripped
+        # in pass 1; any current entries missing from a stale or
+        # hand-edited file (e.g. the v2 step-limit defaults on a
+        # migrated harness) are injected before the OCF_LOCAL_REPO_ROOT
+        # line, matching the fresh render's environment order. Existing
+        # entries are never rewritten — user edits survive.
+        agent_env_missing = [
+            line
+            for line in spec.compose_env_fragment.splitlines()
+            if line.startswith("      - ")
+            and line not in lines
+            and line not in spec.legacy_env_lines
+        ]
+        if agent_env_missing and any(
+            existing.startswith("      - OCF_LOCAL_REPO_ROOT=") for existing in lines
+        ):
+            lines = ComposeGenerator._insert_before_line(
+                lines, "      - OCF_LOCAL_REPO_ROOT=", agent_env_missing
             )
 
         # Injection order must match render_compose_template exactly so a

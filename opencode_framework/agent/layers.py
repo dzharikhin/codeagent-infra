@@ -20,6 +20,29 @@ from .registry import ToolSpec
 QWEN_PROJECT_SETTINGS_STUB = "{}\n"
 
 
+def framework_stub_reference(
+    spec: ToolSpec,
+    framework_repo_path: Optional[str],
+) -> Optional[str]:
+    """Build the .env reference to a tool's framework auth stub.
+
+    Args:
+        spec: Tool spec providing the stub location (``stub_relpath``)
+        framework_repo_path: Framework repo root, when known
+
+    Returns:
+        ``${OCF_LOCAL_FRAMEWORK_PATH}``-based reference when the repo is
+        known and the stub file exists, else None
+    """
+    if not framework_repo_path:
+        return None
+    stub = Path(framework_repo_path).joinpath("framework-config", *spec.stub_relpath)
+    if not stub.is_file():
+        return None
+    rel = "/".join(("framework-config", *spec.stub_relpath))
+    return f"${{OCF_LOCAL_FRAMEWORK_PATH}}/{rel}"
+
+
 @dataclass
 class GlobalLayer:
     """Resolved global layer for one tool."""

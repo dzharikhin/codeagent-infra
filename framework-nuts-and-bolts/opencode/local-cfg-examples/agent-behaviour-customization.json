@@ -1,21 +1,13 @@
 {
   "$schema": "https://opencode.ai/config.json",
-  "agent": {
+  "agents": {
     "plan": {
-      "permission": {
-        "session": "allow",
-        "read": "allow"
-      },
-      "thinking": {
-        "type": "adaptive"
-      },
-      "output_config": {"effort": "max"}
+      "permissions": [
+        { "action": "read", "resource": "*", "effect": "allow" }
+      ]
     },
     "build": {
-      "permission": {
-        "session": "allow"
-      },
-      "prompt": "You are devops developer:\n{file:framework-nuts-and-bolts/agents/build-agent-basic-guidelines.md}"
+      "system": "You are devops developer:\n{file:framework-nuts-and-bolts/common/agents/build-agent-basic-guidelines.md}"
     }
   }
 }

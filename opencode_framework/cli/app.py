@@ -956,6 +956,35 @@ def _resolve_server_port(
     return host_port
 
 
+def _warn_json_env_vars(final_env: Dict[str, str], spec: ToolSpec) -> None:
+    """Warn about tool-native env vars whose values must be JSON objects.
+
+    opencode silently drops the whole ``OPENCODE_CLI_CONFIG_CONTENT``
+    when it does not decode (and drops every CLI setting when a known
+    key has a wrong type), so a typo in ``.env`` would otherwise cost
+    an unexplained no-op.
+
+    Args:
+        final_env: Merged launch environment.
+        spec: ToolSpec of the configured agent.
+    """
+    for var in spec.json_env_vars:
+        value = (final_env.get(var) or "").strip()
+        if not value:
+            continue
+        try:
+            parsed: object = json.loads(value)
+        except ValueError:
+            parsed = None
+        if not isinstance(parsed, dict):
+            typer.secho(
+                f"Warning: {var} does not parse as a JSON object; the "
+                "agent will ignore it. Fix the value in .env (it must be "
+                "single-line JSON).",
+                fg=typer.colors.YELLOW,
+            )
+
+
 def _ensure_server_token(final_env: Dict[str, str], spec: ToolSpec) -> None:
     """Auto-generate the serve token when the tool requires one.
 
@@ -1961,6 +1990,8 @@ def launch(
     for warning in warnings:
         typer.secho(f"Warning: {warning}", fg=typer.colors.YELLOW)
 
+    _warn_json_env_vars(final_env, spec)
+
     subprocess_env = build_docker_env(final_env, docker_context)
 
     local_repo_root, fallback_note = _resolve_local_repo_root(
@@ -2261,6 +2292,14 @@ def launch(
         run_cmd.extend(spec.serve.serve_args)
     elif acp:
         run_cmd.extend(spec.acp.args)
+    elif spec.tui_args and not args:
+        # Bare interactive launch: tools whose plain invocation needs
+        # flags get them (opencode v2: --standalone, a private server
+        # that dies with the client — a bare `opencode` would otherwise
+        # attach to a shared background service an ephemeral sandbox
+        # must not rely on). User args after `--` pass through
+        # untouched.
+        run_cmd.extend(spec.tui_args)
     run_cmd.extend(args)
 
     if acp:

@@ -1,14 +1,15 @@
 {
   "$schema": "https://opencode.ai/config.json",
-  "enabled_providers": [
-    "zai"
+  "policies": [
+    { "action": "provider.use", "resource": "*", "effect": "deny" },
+    { "action": "provider.use", "resource": "zai", "effect": "allow" }
   ],
-  "plugin": [
+  "plugins": [
     "opencode-models-discovery@latest"
   ],
-  "provider": {
+  "providers": {
     "zai": {
-      "options": {
+      "settings": {
         "baseURL": "https://api.z.ai/api/coding/paas/v4",
         "modelsDiscovery": {
           "enabled": true

@@ -8,6 +8,8 @@ from typing import List, Optional, Tuple
 import typer
 from dotenv import dotenv_values
 
+from opencode_framework.agent.layers import framework_stub_reference
+from opencode_framework.agent.registry import DEFAULT_TOOL, get_tool_spec
 from opencode_framework.config import (
     get_local_home,
     host_gitconfig_path,
@@ -314,10 +316,24 @@ def prompt_ssh_files(current: Optional[List[str]] = None) -> List[str]:
     return entries
 
 
+def _raw_env_value(lines: List[str], key: str) -> Optional[str]:
+    """Read a raw ``KEY=value`` entry from .env lines (no interpolation).
+
+    Returns the stripped value of the first entry, or None when the key
+    is absent or empty.
+    """
+    for line in lines:
+        if line.startswith(f"{key}="):
+            value = line[len(key) + 1 :].strip()
+            return value or None
+    return None
+
+
 def reconcile_env_for_features(
     env_path: Path,
     java_build_tools: List[str],
     ssh_enabled: bool = False,
+    agent_tool: str = DEFAULT_TOOL,
 ) -> bool:
     """Reconcile feature-dependent entries in the config worktree's .env.
 
@@ -343,12 +359,22 @@ def reconcile_env_for_features(
     otherwise: unlike the mirror keys it is a framework decision, not
     host state, so user-edited values survive every reconfigure.
 
+    For tools that do not mirror a host auth file (opencode v2), the
+    ``OCF_GLOBAL_AUTH_PATH`` entry is pinned to the framework stub:
+    v2 copies a mirrored legacy ``auth.json`` once into the sandbox
+    credential store, persisting credentials there and outranking
+    env-provided keys, so the sandbox must never point at a real
+    credential file. The pin lands before the first v2 start, keeping
+    the one-time copy a no-op.
+
     Args:
         env_path: Path to the config worktree's .env file.
         java_build_tools: Final Java build tool selection
-            (e.g. ["maven"], ["gradle"], ["maven", "gradle"]).
+            (e.g., ["maven"], ["gradle"], ["maven", "gradle"]).
         ssh_enabled: Whether the ssh feature is enabled; gates the
             ``OCF_SSH_DIR_PATH`` value.
+        agent_tool: Agent tool name ("opencode" | "qwen" | "dsh");
+            drives the auth-stub pin (non-mirroring tools only).
 
     Returns:
         True when the file content changed.
@@ -369,8 +395,21 @@ def reconcile_env_for_features(
         for line in lines
     )
 
+    # Auth-stub pin for non-mirroring tools (opencode v2): the stub
+    # reference is derived from the harness's own
+    # OCF_LOCAL_FRAMEWORK_PATH entry, so no framework detection is
+    # needed here. None leaves the auth line untouched.
+    stub_auth_ref: Optional[str] = None
+    if not get_tool_spec(agent_tool).mirror_host_auth:
+        framework_path = _raw_env_value(lines, "OCF_LOCAL_FRAMEWORK_PATH")
+        if framework_path:
+            stub_auth_ref = framework_stub_reference(
+                get_tool_spec(agent_tool), framework_path
+            )
+
     out: List[str] = []
     seen = {key: False for key in desired_values}
+    seen_auth = False
     seen_gradle = False
 
     for line in lines:
@@ -386,6 +425,14 @@ def reconcile_env_for_features(
             if not seen[key_match]:
                 seen[key_match] = True
                 out.append(f"{key_match}={desired_values[key_match]}")
+            continue
+        if stub_auth_ref is not None and (
+            line.startswith("OCF_GLOBAL_AUTH_PATH=")
+            or line.startswith("export OCF_GLOBAL_AUTH_PATH=")
+        ):
+            if not seen_auth:
+                seen_auth = True
+                out.append(f"OCF_GLOBAL_AUTH_PATH={stub_auth_ref}")
             continue
         if line.startswith("GRADLE_OPTS=") or line.startswith("export GRADLE_OPTS="):
             if have_gradle:
@@ -445,6 +492,11 @@ def reconcile_env_for_features(
             "OCF_GITCONFIG_PATH=",
             [f"OCF_SSH_DIR_PATH={desired_values['OCF_SSH_DIR_PATH']}"],
         )
+    if stub_auth_ref is not None and not seen_auth:
+        _insert_after(
+            "OCF_GLOBAL_CONFIG_PATH=",
+            [f"OCF_GLOBAL_AUTH_PATH={stub_auth_ref}"],
+        )
     if not ssh_agent_dir_seen:
         # Fixed default path; preserved verbatim once present (see
         # docstring) — insert only, never rewrite.
@@ -475,7 +527,11 @@ def update_features(
     ``same`` is set — the detected selection is then used as-is, so
     non-interactive runs still reconcile), and surgically updates
     devcontainer.json and
-    docker-compose.yaml when anything changes. The Dockerfile-generating
+    docker-compose.yaml when anything changes. The agent install
+    feature entry is reconciled too (legacy keys swapped for the
+    current one), so tool-install migrations propagate through
+    ``reconfigure`` instead of freezing at harness-creation time. The
+    Dockerfile-generating
         ``initializeCommand`` is always re-rendered from current framework
         code so image-level fixes (podman engine setup, containers.conf
         changes, the managed podman package list) propagate through
@@ -483,7 +539,8 @@ def update_features(
         harness-creation time; legacy feature keys (docker-in-docker:2) are
     migrated to the podman representation. The .env is always
     reconciled (host dotfile mirror paths, managed GRADLE_OPTS lines,
-    legacy DOCKER_HOST migration) to match the final feature selection
+    legacy DOCKER_HOST migration, the v2 auth-stub pin for
+    non-mirroring tools) to match the final feature selection
     and current host file state.
 
     The ssh feature's state lives in the compose per-file mounts (it
@@ -524,6 +581,19 @@ def update_features(
 
     current_features = DevcontainerGenerator.detect(devcontainer)
     current_java_build_tools = DevcontainerGenerator.detect_build_tools(devcontainer)
+
+    # Reconcile the agent install entry (legacy feature keys → the
+    # current key): the image must track the framework's tool choice,
+    # which the optional-feature delta below never touches. Existing
+    # current entries are preserved (user-edited options survive).
+    if DevcontainerGenerator.reconcile_agent_install(
+        devcontainer, get_tool_spec(agent_tool)
+    ):
+        typer.secho(
+            f"Updated {config_dir.name}/devcontainer.json "
+            f"(agent install feature for {agent_tool})",
+            fg=typer.colors.GREEN,
+        )
 
     compose_path = config_dir / "docker-compose.yaml"
     compose_text = ""
@@ -652,10 +722,24 @@ def update_features(
             fg=typer.colors.YELLOW,
         )
     env_path = config_dir / ".env"
+    if env_path.is_file():
+        # A v1.x version pin can no longer work: the framework config
+        # now targets OpenCode 2, so the harness would build a v1 binary
+        # against v2 configuration.
+        agent_version = (dotenv_values(env_path).get("OCF_AGENT_VERSION") or "").strip()
+        if agent_version.startswith("1."):
+            typer.secho(
+                "Warning: OCF_AGENT_VERSION is pinned to OpenCode 1.x "
+                f"({agent_version}), but the framework configuration "
+                "targets OpenCode 2. Set OCF_AGENT_VERSION=latest (the "
+                "newest v2) or a 2.x.y pin in .env.",
+                fg=typer.colors.YELLOW,
+            )
     if env_path.is_file() and reconcile_env_for_features(
         env_path,
         new_java_build_tools,
         ssh_enabled="ssh" in new_features,
+        agent_tool=agent_tool,
     ):
         typer.secho(f"Updated {config_dir.name}/.env", fg=typer.colors.GREEN)
         changed = True
