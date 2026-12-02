@@ -20,6 +20,7 @@ from opencode_framework.generators.templates import (
     SSH_AGENT_MOUNT_LINE,
     SSH_AGENT_SOCK_ENV_LINE,
     SSH_MOUNT_LINE,
+    TESTCONTAINERS_RYUK_ENV_LINE,
     TemplateHandler,
     managed_entrypoint,
     ssh_file_mount_line,
@@ -55,7 +56,7 @@ def _render_compose_caps(
     java_build_tools: List[str] = None,
 ) -> str:
     return TemplateHandler.render_compose_template(
-        repo_name, features, ports, java_build_tools, podman_caps=True
+        repo_name, features, ports, java_build_tools, docker_caps=True
     )
 
 
@@ -305,7 +306,7 @@ class TestApplyDelta:
         DevcontainerGenerator.apply_delta(dc, add=[], remove=["ssh"])
         entry = dc["features"][DevcontainerGenerator.APT_PACKAGES_FEATURE_URL]
         packages = entry["packages"].split(",")
-        assert "podman" in packages
+        assert "docker.io" in packages
         assert "openssh-client" in packages
 
 
@@ -354,11 +355,18 @@ class TestRebuildFeatures:
         assert ("seccomp=unconfined" in text) is has_docker
         assert ("/dev/fuse" in text) is has_docker
         # Managed sandbox-interior Docker API endpoint entry accompanies
-        # the docker feature
+        # the docker feature, as does the unprivileged-Ryuk reaper entry
         assert (DOCKER_HOST_ENV_LINE in text) is has_docker
-        # Podman graph-root volume is pinned at /home/vscode/.local/share/containers
+        assert (TESTCONTAINERS_RYUK_ENV_LINE in text) is has_docker
+        # The Ryuk entry rides directly after DOCKER_HOST (fresh render
+        # and reconciler must agree on the position).
+        if has_docker:
+            host_idx = text.index(DOCKER_HOST_ENV_LINE)
+            ryuk_idx = text.index(TESTCONTAINERS_RYUK_ENV_LINE)
+            assert ryuk_idx > host_idx
+        # Docker data-root volume is pinned at the rootless data root
         assert (
-            f"docker-{self.REPO}-opencode:/home/vscode/.local/share/containers" in text
+            f"docker-{self.REPO}-opencode:/home/vscode/.local/share/docker" in text
         ) is has_docker
         # Python venv volume is mounted at ${OCF_LOCAL_REPO_ROOT:-${PWD}}/.venv
         assert (
@@ -474,13 +482,12 @@ class TestRebuildFeatures:
         assert '["opencode"]' not in rebuilt
         assert "seccomp=unconfined" in rebuilt
         assert (
-            f"docker-{self.REPO}-opencode:/home/vscode/.local/share/containers"
-            in rebuilt
+            f"docker-{self.REPO}-opencode:/home/vscode/.local/share/docker" in rebuilt
         )
 
     def test_docker_entrypoint_managed(self):
-        """Entrypoint is a managed line: docker on installs the API
-        service wrapper, docker off restores the plain binary, and
+        """Entrypoint is a managed line: docker on installs the engine
+        starter wrapper, docker off restores the plain binary, and
         legacy values are rewritten in both directions."""
         plain = json.dumps(["opencode"])
         wrapper = managed_entrypoint("opencode", True)
@@ -507,13 +514,11 @@ class TestRebuildFeatures:
         assert lst[4] == "opencode"
         # File form: $$ survives inside the JSON string.
         assert lst[2].endswith('exec "$${@:-opencode}"')
-        # Runtime form (compose unescapes $$ -> $): forwarded args with a
-        # bare-binary fallback, stale-socket cleanup, service + log paths.
+        # Runtime form (compose unescapes $$ -> $): the engine starter
+        # runs before the agent, with a bare-binary fallback.
         runtime = lst[2].replace("$$", "$")
         assert 'exec "${@:-opencode}"' in runtime
-        assert "rm -f /tmp/ocf-docker.sock" in runtime
-        assert "docker system service --time 0 unix:///tmp/ocf-docker.sock" in runtime
-        assert "> /tmp/ocf-docker.log 2>&1" in runtime
+        assert "/usr/local/bin/ocf-dockerd-start" in runtime
 
     def test_toggle_docker_off(self):
         text = _render_compose(self.REPO, ["docker"])
@@ -624,15 +629,15 @@ class TestRebuildFeatures:
         assert '["opencode"]' in rebuilt
 
     def test_legacy_remote_user_graph_root_migrated(self):
-        """Pre-wrapper graph-root mount (REMOTE_USER-relative home) is
-        rewritten to the pinned /home/vscode target."""
+        """Pre-wrapper podman-era graph-root mount (REMOTE_USER-relative
+        home) is rewritten to the current pinned /home/vscode data root."""
         text = _render_compose(self.REPO, ["docker"]).replace(
-            "/home/vscode/.local/share/containers",
+            "/home/vscode/.local/share/docker",
             "/home/${REMOTE_USER}/.local/share/containers",
         )
         rebuilt = self._rebuild(text, ["docker"])
         assert "/home/${REMOTE_USER}/.local/share/containers" not in rebuilt
-        assert f"docker-{self.REPO}-opencode:/home/vscode/.local/share/containers" in (
+        assert f"docker-{self.REPO}-opencode:/home/vscode/.local/share/docker" in (
             rebuilt
         )
 
@@ -797,55 +802,56 @@ class TestRebuildFeaturesCapsMode:
     REPO = "myrepo"
 
     def test_standard_to_caps_flip(self):
-        """Rebuilding a standard harness with podman_caps=True yields the
-        caps security block and the /var/lib/containers graph root."""
+        """Rebuilding a standard harness with docker_caps=True yields the
+        caps security block and the /var/lib/docker data root."""
         text = _render_compose(self.REPO, ["docker"])
         assert "SYS_ADMIN" not in text
 
         rebuilt = ComposeGenerator.rebuild_features(
-            text, self.REPO, ["docker"], podman_caps=True
+            text, self.REPO, ["docker"], docker_caps=True
         )
         assert "      - SYS_ADMIN" in rebuilt
         assert "      - NET_ADMIN" in rebuilt
-        assert f"docker-{self.REPO}-opencode:/var/lib/containers" in rebuilt
+        assert "      - SYS_PTRACE" in rebuilt
+        assert f"docker-{self.REPO}-opencode:/var/lib/docker" in rebuilt
         assert (
-            f"docker-{self.REPO}-opencode:/home/vscode/.local/share/containers"
+            f"docker-{self.REPO}-opencode:/home/vscode/.local/share/docker"
             not in rebuilt
         )
 
     def test_caps_to_standard_flip(self):
-        """Rebuilding a caps harness with podman_caps=False yields the
-        cap-free security block and the pinned vscode graph root."""
+        """Rebuilding a caps harness with docker_caps=False yields the
+        cap-free security block and the rootless Docker data root."""
         text = _render_compose_caps(self.REPO, ["docker"])
         assert "SYS_ADMIN" in text
 
         rebuilt = ComposeGenerator.rebuild_features(
-            text, self.REPO, ["docker"], podman_caps=False
+            text, self.REPO, ["docker"], docker_caps=False
         )
         assert "SYS_ADMIN" not in rebuilt
         assert "NET_ADMIN" not in rebuilt
+        assert "SYS_PTRACE" not in rebuilt
         assert (
-            f"docker-{self.REPO}-opencode:/home/vscode/.local/share/containers"
-            in rebuilt
+            f"docker-{self.REPO}-opencode:/home/vscode/.local/share/docker" in rebuilt
         )
-        assert "/var/lib/containers" not in rebuilt
+        assert "/var/lib/docker" not in rebuilt
 
     def test_stale_harness_converges_to_caps(self):
-        """A pre-caps harness rebuilt with podman_caps=True converges to
+        """A pre-caps harness rebuilt with docker_caps=True converges to
         the exact fresh caps render (byte identity)."""
         stale = _render_compose(self.REPO, ["docker", "python"])
         rebuilt = ComposeGenerator.rebuild_features(
-            stale, self.REPO, ["docker", "python"], podman_caps=True
+            stale, self.REPO, ["docker", "python"], docker_caps=True
         )
         fresh = _render_compose_caps(self.REPO, ["docker", "python"])
         assert rebuilt == fresh
 
     def test_stale_harness_converges_to_standard(self):
-        """A caps harness rebuilt with podman_caps=False converges to the
+        """A caps harness rebuilt with docker_caps=False converges to the
         exact fresh standard render (byte identity)."""
         stale = _render_compose_caps(self.REPO, ["docker", "python"])
         rebuilt = ComposeGenerator.rebuild_features(
-            stale, self.REPO, ["docker", "python"], podman_caps=False
+            stale, self.REPO, ["docker", "python"], docker_caps=False
         )
         fresh = _render_compose(self.REPO, ["docker", "python"])
         assert rebuilt == fresh
@@ -854,10 +860,10 @@ class TestRebuildFeaturesCapsMode:
         """Applying the same mode twice yields identical output."""
         text = _render_compose(self.REPO, ["docker"])
         once = ComposeGenerator.rebuild_features(
-            text, self.REPO, ["docker"], podman_caps=True
+            text, self.REPO, ["docker"], docker_caps=True
         )
         twice = ComposeGenerator.rebuild_features(
-            once, self.REPO, ["docker"], podman_caps=True
+            once, self.REPO, ["docker"], docker_caps=True
         )
         assert once == twice
 
@@ -871,37 +877,69 @@ class TestRebuildFeaturesCapsMode:
         text = _render_compose(self.REPO, ["docker"])
         assert legacy_mount not in text
         stale = text.replace(
-            f"      - docker-{self.REPO}-opencode:/home/vscode/.local/share/containers",
+            f"      - docker-{self.REPO}-opencode:/home/vscode/.local/share/docker",
             legacy_mount,
         )
         rebuilt = ComposeGenerator.rebuild_features(
-            stale, self.REPO, ["docker"], podman_caps=True
+            stale, self.REPO, ["docker"], docker_caps=True
         )
         assert legacy_mount not in rebuilt
-        assert f"docker-{self.REPO}-opencode:/var/lib/containers" in rebuilt
+        assert f"docker-{self.REPO}-opencode:/var/lib/docker" in rebuilt
 
-    def test_legacy_dind_stripped_in_caps_mode(self):
-        """The legacy DinD /var/lib/docker mount is stripped and the caps
-        graph root injected instead."""
-        legacy_dind = f"      - docker-{self.REPO}-opencode:/var/lib/docker"
+    def test_legacy_podman_targets_stripped(self):
+        """The retired podman-era mount targets (standard and caps graph
+        roots) are stripped and the current targets injected instead."""
+        for legacy_target in (
+            "/home/vscode/.local/share/containers",
+            "/var/lib/containers",
+        ):
+            text = _render_compose(self.REPO, ["docker"])
+            stale = text.replace(
+                f"      - docker-{self.REPO}-opencode:/home/vscode/.local/share/docker",
+                f"      - docker-{self.REPO}-opencode:{legacy_target}",
+            )
+            for caps in (False, True):
+                rebuilt = ComposeGenerator.rebuild_features(
+                    stale, self.REPO, ["docker"], docker_caps=caps
+                )
+                assert f"docker-{self.REPO}-opencode:{legacy_target}" not in rebuilt
+                expected = (
+                    "/var/lib/docker" if caps else "/home/vscode/.local/share/docker"
+                )
+                assert f"docker-{self.REPO}-opencode:{expected}" in rebuilt
+
+    def test_legacy_dind_target_equals_caps_target(self):
+        """The very first Docker-in-Docker generation mounted the volume
+        at /var/lib/docker — today's caps target — so a stale DinD line
+        survives a caps rebuild byte-identically (it is the current
+        managed line), while a standard rebuild moves it to the rootless
+        data root."""
+        dind_line = f"      - docker-{self.REPO}-opencode:/var/lib/docker"
         text = _render_compose(self.REPO, ["docker"])
         stale = text.replace(
-            f"      - docker-{self.REPO}-opencode:/home/vscode/.local/share/containers",
-            legacy_dind,
+            f"      - docker-{self.REPO}-opencode:/home/vscode/.local/share/docker",
+            dind_line,
         )
-        rebuilt = ComposeGenerator.rebuild_features(
-            stale, self.REPO, ["docker"], podman_caps=True
+        caps_rebuilt = ComposeGenerator.rebuild_features(
+            stale, self.REPO, ["docker"], docker_caps=True
         )
-        assert legacy_dind not in rebuilt
-        assert "privileged" not in rebuilt
-        assert f"docker-{self.REPO}-opencode:/var/lib/containers" in rebuilt
+        assert dind_line in caps_rebuilt
+        assert "privileged" not in caps_rebuilt
+        std_rebuilt = ComposeGenerator.rebuild_features(
+            stale, self.REPO, ["docker"], docker_caps=False
+        )
+        assert dind_line not in std_rebuilt
+        assert (
+            f"docker-{self.REPO}-opencode:/home/vscode/.local/share/docker"
+            in std_rebuilt
+        )
 
     def test_no_docker_feature_caps_mode_uses_base_block(self):
-        """Without the docker feature, podman_caps has no effect: the
+        """Without the docker feature, docker_caps has no effect: the
         base security block is used and no caps appear."""
         text = _render_compose(self.REPO, ["python"])
         rebuilt = ComposeGenerator.rebuild_features(
-            text, self.REPO, ["python"], podman_caps=True
+            text, self.REPO, ["python"], docker_caps=True
         )
         assert "SYS_ADMIN" not in rebuilt
         assert "seccomp=unconfined" not in rebuilt
@@ -1072,18 +1110,18 @@ class TestRenderComposeTemplateVolumeFix:
         assert "\nvolumes:" not in text
 
     def test_docker_only_has_volumes_header(self):
-        """Podman adds a named volume for its graph root."""
+        """Docker adds a named volume for its data root."""
         text = _render_compose("repo", ["docker"])
         assert "\nvolumes:" in text
         assert "  docker-repo-opencode:" in text.split("\n")
 
-    def test_docker_volume_mounts_local_share_containers(self):
-        """Podman mount targets the pinned vscode graph root."""
+    def test_docker_volume_mounts_local_share_docker(self):
+        """The docker mount targets the rootless Docker data root."""
         text = _render_compose("repo", ["docker"])
-        assert "docker-repo-opencode:/home/vscode/.local/share/containers" in text
+        assert "docker-repo-opencode:/home/vscode/.local/share/docker" in text
 
     def test_python_and_docker_both_volumes(self):
-        """Python and Podman both add top-level volume keys."""
+        """Python and Docker both add top-level volume keys."""
         text = _render_compose("repo", ["python", "docker"])
         assert text.count("\nvolumes:") == 1
         assert "  venv-repo-opencode:" in text.split("\n")
@@ -1217,12 +1255,12 @@ class TestUpdateFeatures:
         assert (opencode_dir / "devcontainer.json").read_text() == dc_before
         assert (opencode_dir / "docker-compose.yaml").read_text() == compose_before
 
-    def test_reconfigure_refreshes_managed_podman_packages(
+    def test_reconfigure_refreshes_managed_docker_packages(
         self, tmp_path: Path, monkeypatch
     ):
-        """A podman-form harness with a stale package list (older
-        framework, e.g. predating the nftables addition) must pick up
-        the current managed podman packages on reconfigure — even with
+        """A docker-form harness with a stale package list (older
+        framework, e.g. predating the iptables addition) must pick up
+        the current managed Docker packages on reconfigure — even with
         an unchanged feature selection — and stay byte-stable
         afterwards."""
         monkeypatch.setattr(features, "is_interactive", lambda: False)
@@ -1230,11 +1268,11 @@ class TestUpdateFeatures:
         opencode_dir = self._seed_opencode(tmp_path, ["docker"])
 
         # Simulate a harness generated by an older framework version:
-        # the apt-packages list predates the nftables addition.
+        # the apt-packages list predates the iptables addition.
         dc = json.loads((opencode_dir / "devcontainer.json").read_text())
         apt_url = DevcontainerGenerator.APT_PACKAGES_FEATURE_URL
         stale = [
-            p for p in dc["features"][apt_url]["packages"].split(",") if p != "nftables"
+            p for p in dc["features"][apt_url]["packages"].split(",") if p != "iptables"
         ]
         dc["features"][apt_url]["packages"] = ",".join(stale)
         (opencode_dir / "devcontainer.json").write_text(json.dumps(dc, indent=2) + "\n")
@@ -1244,8 +1282,8 @@ class TestUpdateFeatures:
         assert result is True
         refreshed = json.loads((opencode_dir / "devcontainer.json").read_text())
         merged = refreshed["features"][apt_url]["packages"].split(",")
-        assert "podman" in merged
-        assert "nftables" in merged
+        assert "docker.io" in merged
+        assert "iptables" in merged
         # Feature selection untouched: docker still the only enabled feature.
         assert DevcontainerGenerator.detect(refreshed) == ["docker"]
         # Byte-stable on the immediate second run.
@@ -1254,6 +1292,42 @@ class TestUpdateFeatures:
             features.update_features(opencode_dir, tmp_path.name, "opencode") is False
         )
         assert (opencode_dir / "devcontainer.json").read_text() == dc_second
+
+    def test_reconfigure_swaps_retired_podman_packages(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """A podman-era harness is migrated to the Docker packages on
+        reconfigure: the podman-only names disappear, the shared
+        rootless extras survive, and the Docker engine packages land —
+        with an unchanged feature selection."""
+        monkeypatch.setattr(features, "is_interactive", lambda: False)
+        self._forbid_prompts(monkeypatch)
+        opencode_dir = self._seed_opencode(tmp_path, ["docker"])
+
+        # Simulate a harness generated by the podman-era framework.
+        dc = json.loads((opencode_dir / "devcontainer.json").read_text())
+        apt_url = DevcontainerGenerator.APT_PACKAGES_FEATURE_URL
+        dc["features"][apt_url]["packages"] = (
+            "ripgrep,podman,podman-docker,podman-compose,fuse-overlayfs,"
+            "fuse3,uidmap,slirp4netns,passt,nftables"
+        )
+        (opencode_dir / "devcontainer.json").write_text(json.dumps(dc, indent=2) + "\n")
+
+        result = features.update_features(opencode_dir, tmp_path.name, "opencode")
+
+        assert result is True
+        refreshed = json.loads((opencode_dir / "devcontainer.json").read_text())
+        merged = refreshed["features"][apt_url]["packages"].split(",")
+        assert "ripgrep" in merged
+        assert "docker.io" in merged
+        assert "rootlesskit" in merged
+        # Engine-specific podman names are gone, shared extras stay.
+        assert "podman" not in merged
+        assert "podman-docker" not in merged
+        assert "podman-compose" not in merged
+        assert "nftables" not in merged
+        assert "fuse-overlayfs" in merged
+        assert DevcontainerGenerator.detect(refreshed) == ["docker"]
 
     def test_same_skips_prompts_on_tty(self, tmp_path: Path, monkeypatch):
         """same=True forces the non-interactive path even on a TTY: no
@@ -1280,28 +1354,29 @@ class TestUpdateFeatures:
 
     def test_non_interactive_reconciles_caps_flip(self, tmp_path: Path, monkeypatch):
         """Non-TTY reconcile still flips compose to caps mode and re-renders
-        the caps initializer — a CI reconfigure on a switched daemon must
-        not leave a harness that fails launch validation."""
+        the initializer — a CI reconfigure on a switched daemon must not
+        leave a harness that fails launch validation (the Dockerfile block
+        is mode-independent, so only compose content changes)."""
         monkeypatch.setattr(features, "is_interactive", lambda: False)
         self._forbid_prompts(monkeypatch)
         opencode_dir = self._seed_opencode(tmp_path, ["docker"])
 
         result = features.update_features(
-            opencode_dir, tmp_path.name, "opencode", podman_caps=True
+            opencode_dir, tmp_path.name, "opencode", docker_caps=True
         )
 
         assert result is True
         dc = json.loads((opencode_dir / "devcontainer.json").read_text())
-        assert "mount -o remount,rw /proc/sys" in dc["initializeCommand"]
+        assert "dockerd" in dc["initializeCommand"]
         compose = (opencode_dir / "docker-compose.yaml").read_text()
         assert "      - SYS_ADMIN" in compose
-        assert f"docker-{tmp_path.name}-opencode:/var/lib/containers" in compose
+        assert f"docker-{tmp_path.name}-opencode:/var/lib/docker" in compose
 
     def test_legacy_dind_harness_is_migrated(self, tmp_path: Path, monkeypatch):
         """A legacy docker-in-docker harness is reconciled end to end:
-        the stale feature key is replaced by the podman packages, the
-        old-style initializer is re-rendered with the caps block, and
-        the compose converges to caps mode."""
+        the stale feature key is replaced by the Docker packages, the
+        old-style initializer is re-rendered with the engine starter,
+        and the compose converges to caps mode."""
         monkeypatch.setattr(features, "is_interactive", lambda: True)
         monkeypatch.setattr(
             features,
@@ -1328,7 +1403,7 @@ class TestUpdateFeatures:
         )
 
         result = features.update_features(
-            opencode_dir, tmp_path.name, "opencode", podman_caps=True
+            opencode_dir, tmp_path.name, "opencode", docker_caps=True
         )
         assert result is True
 
@@ -1338,15 +1413,14 @@ class TestUpdateFeatures:
         packages = features_map[DevcontainerGenerator.APT_PACKAGES_FEATURE_URL][
             "packages"
         ]
-        assert "podman" in packages.split(",")
+        assert "docker.io" in packages.split(",")
         # The initializer is re-rendered from current code: heredoc style
-        # with the caps block (cgroups conf baked, storage auto-detected).
+        # with the mode-independent engine starter.
         initialize = migrated["initializeCommand"]
         assert "OCF_DOCKERFILE_EOF" in initialize
         assert "echo -e" not in initialize
-        assert "'cgroups = \"disabled\"'" in initialize
-        assert 'driver = "vfs"' not in initialize
-        assert "mount -o remount,rw /proc/sys" in initialize
+        assert "ocf-dockerd-start" in initialize
+        assert "containers.conf" not in initialize
         # Untouched keys survive the surgical write.
         assert migrated["build"] == {
             "dockerfile": "runtime_data/Dockerfile",
@@ -1355,7 +1429,7 @@ class TestUpdateFeatures:
         # Compose reconciled to caps mode.
         compose = (opencode_dir / "docker-compose.yaml").read_text()
         assert "      - SYS_ADMIN" in compose
-        assert f"docker-{tmp_path.name}-opencode:/var/lib/containers" in compose
+        assert f"docker-{tmp_path.name}-opencode:/var/lib/docker" in compose
 
     def test_update_features_idempotent(self, tmp_path: Path, monkeypatch):
         """A second reconcile run over an already-reconciled harness
@@ -1372,7 +1446,7 @@ class TestUpdateFeatures:
         # First run flips to caps mode: initializer + compose reconciled.
         assert (
             features.update_features(
-                opencode_dir, tmp_path.name, "opencode", podman_caps=True
+                opencode_dir, tmp_path.name, "opencode", docker_caps=True
             )
             is True
         )
@@ -1380,7 +1454,7 @@ class TestUpdateFeatures:
         compose_after = (opencode_dir / "docker-compose.yaml").read_text()
 
         result = features.update_features(
-            opencode_dir, tmp_path.name, "opencode", podman_caps=True
+            opencode_dir, tmp_path.name, "opencode", docker_caps=True
         )
 
         assert result is False
@@ -1544,8 +1618,7 @@ class TestUpdateFeatures:
 
         # Manually create a drifted compose without the docker volume
         drifted = compose_before.replace(
-            f"      - docker-{tmp_path.name}-opencode:"
-            "/home/vscode/.local/share/containers",
+            f"      - docker-{tmp_path.name}-opencode:/home/vscode/.local/share/docker",
             "",
         )
         (opencode_dir / "docker-compose.yaml").write_text(drifted)
@@ -1565,7 +1638,7 @@ class TestUpdateFeatures:
 
         # Verify compose is now reconciled - the docker volume is restored
         compose_after = (opencode_dir / "docker-compose.yaml").read_text()
-        assert ".local/share/containers" in compose_after
+        assert ".local/share/docker" in compose_after
         assert f"docker-{tmp_path.name}-opencode" in compose_after
         assert "seccomp=unconfined" in compose_after
 
@@ -1591,7 +1664,7 @@ class TestUpdateFeatures:
         # Verify compose is unchanged and still valid
         compose_after = (opencode_dir / "docker-compose.yaml").read_text()
         assert "seccomp=unconfined" in compose_after
-        assert ".local/share/containers" in compose_after
+        assert ".local/share/docker" in compose_after
         assert managed_entrypoint("opencode", True) in compose_after
 
     def test_env_reconciled_during_update(self, tmp_path: Path, monkeypatch):
@@ -1749,16 +1822,16 @@ class TestMigrateLegacyDind:
         assert dev == {"features": {"ghcr.io/devcontainers/features/git:1": {}}}
 
     def test_migrates_and_merges_podman_when_docker_active(self):
-        """The legacy key is removed and the podman packages merged when
+        """The legacy key is removed and the Docker packages merged when
         docker stays active."""
         dev = {"features": {DevcontainerGenerator.LEGACY_DIND_FEATURE_URL: {}}}
         assert DevcontainerGenerator.migrate_legacy_dind(dev, ["docker"]) is True
         assert DevcontainerGenerator.LEGACY_DIND_FEATURE_URL not in dev["features"]
         entry = dev["features"][DevcontainerGenerator.APT_PACKAGES_FEATURE_URL]
-        assert "podman" in entry["packages"].split(",")
+        assert "docker.io" in entry["packages"].split(",")
 
     def test_removes_key_without_packages_when_docker_deselected(self):
-        """With docker deselected the key still goes, but no podman
+        """With docker deselected the key still goes, but no Docker
         packages are merged."""
         dev = {"features": {DevcontainerGenerator.LEGACY_DIND_FEATURE_URL: {}}}
         assert DevcontainerGenerator.migrate_legacy_dind(dev, []) is True
@@ -2858,12 +2931,14 @@ class TestSshAgentManagedLines:
 
     def test_agent_env_line_after_docker_host(self):
         """Environment order matches the fresh render: XDG_CACHE_HOME,
-        DOCKER_HOST (docker feature), then the SSH_AUTH_SOCK entry."""
+        DOCKER_HOST, the Ryuk reaper entry (docker feature), then the
+        SSH_AUTH_SOCK entry."""
         text = _render_compose("myrepo", ["docker"])
         idx_cache = text.index("      - XDG_CACHE_HOME")
         idx_docker = text.index(DOCKER_HOST_ENV_LINE)
+        idx_ryuk = text.index(TESTCONTAINERS_RYUK_ENV_LINE)
         idx_agent = text.index(SSH_AGENT_SOCK_ENV_LINE)
-        assert idx_cache < idx_docker < idx_agent
+        assert idx_cache < idx_docker < idx_ryuk < idx_agent
 
     def test_agent_env_line_after_xdg_without_docker(self):
         text = _render_compose("myrepo", [])

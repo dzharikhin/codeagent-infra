@@ -562,7 +562,7 @@ def init(
     # feature's Dockerfile/compose rendering depends on the outer daemon
     # mode, and a detection failure with docker selected is a hard error
     # (fail before any worktree/generation state is created).
-    podman_caps, remote_user = _detect_podman_caps_or_exit(
+    docker_caps, remote_user = _detect_docker_caps_or_exit(
         dict(os.environ),
         "docker" in wizard_result.optional_features,
         "init",
@@ -600,7 +600,7 @@ def init(
 
     typer.echo(f"Generating {spec.config_dirname}/ directory...")
     orchestrator = GenerationOrchestrator()
-    orchestrator.generate(repo_path, wizard_result, podman_caps=podman_caps)
+    orchestrator.generate(repo_path, wizard_result, docker_caps=docker_caps)
 
     if "ssh" in wizard_result.optional_features and not host_ssh_dir_path(True):
         typer.secho(
@@ -1489,16 +1489,19 @@ def _run_acp_launch(
     _run_acp_session(process, acp_stdout, compose_path, container_name, subprocess_env)
 
 
-def _detect_podman_caps_or_exit(
+def _detect_docker_caps_or_exit(
     subprocess_env: Dict[str, str],
     has_docker_feature: bool,
     cmd_name: str,
 ) -> Tuple[bool, Optional[str]]:
     """Detect the outer daemon mode and derive the caps-mode contract.
 
-    Rootless outer daemon → caps mode (SYS_ADMIN, NET_ADMIN) with
-    ``REMOTE_USER=root`` (container root maps to the host developer);
-    rootful → standard mode (no caps) with ``REMOTE_USER=vscode``.
+    Rootless outer daemon → caps mode (SYS_ADMIN, NET_ADMIN, SYS_PTRACE;
+    the sandbox Docker engine runs as the root agent inside the outer
+    rootlesskit user namespace) with ``REMOTE_USER=root`` (container
+    root maps to the host developer); rootful → standard mode (no
+    caps, Rootless Docker as the vscode agent) with
+    ``REMOTE_USER=vscode``.
 
     Args:
         subprocess_env: Environment for the detection subprocess
@@ -1509,7 +1512,7 @@ def _detect_podman_caps_or_exit(
         cmd_name: Invoking command name, used in remediation hints.
 
     Returns:
-        ``(podman_caps, remote_user)``. ``remote_user`` is None only
+        ``(docker_caps, remote_user)``. ``remote_user`` is None only
         when detection failed without the docker feature — the caller
         must then keep the template default and skip the .env write.
     """
@@ -1538,11 +1541,14 @@ def _detect_podman_caps_or_exit(
         return False, None
     if detected:
         typer.echo(
-            "Docker daemon: rootless → caps mode (SYS_ADMIN, NET_ADMIN), "
-            "REMOTE_USER=root"
+            "Docker daemon: rootless → caps mode (SYS_ADMIN, NET_ADMIN, "
+            "SYS_PTRACE; docker engine inside the userns), REMOTE_USER=root"
         )
         return True, "root"
-    typer.echo("Docker daemon: rootful → standard mode (no caps), REMOTE_USER=vscode")
+    typer.echo(
+        "Docker daemon: rootful → standard mode (no caps, rootless "
+        "docker as vscode), REMOTE_USER=vscode"
+    )
     return False, "vscode"
 
 
@@ -1693,7 +1699,7 @@ def _validate_ssh_mounts(
     return ssh_files, has_agent_footprint
 
 
-def _validate_podman_caps_mode(
+def _validate_docker_caps_mode(
     compose_text: str,
     final_env: Dict[str, str],
     subprocess_env: Dict[str, str],
@@ -1714,8 +1720,8 @@ def _validate_podman_caps_mode(
         compose_text: Current docker-compose.yaml content.
         final_env: Merged launch environment (REMOTE_USER source of truth).
         subprocess_env: Environment for the detection subprocess.
-        repo_name: Repository name (managed docker volume name component).
-        agent_tool: Agent tool name (managed docker volume name component).
+        repo_name: Managed docker volume name component.
+        agent_tool: Managed docker volume name component.
     """
     marker = f"- {managed_volume_name('docker', repo_name, agent_tool)}:"
     if marker not in compose_text:
@@ -1765,6 +1771,85 @@ def _validate_podman_caps_mode(
         err=True,
     )
     raise typer.Exit(1)
+
+
+def _feature_apt_packages(dc_text: Optional[str]) -> List[str]:
+    """Extract the base apt-packages feature list from devcontainer.json.
+
+    Used by the reconfigure engine-migration check: a harness predating
+    the Docker engine carries the podman packages here. Parsing the
+    feature entry (not a substring scan) keeps script comments in the
+    embedded Dockerfile from producing false positives.
+
+    Args:
+        dc_text: devcontainer.json content, or None when unreadable.
+
+    Returns:
+        The package names in the apt-packages feature entry (empty for
+        absent/unparseable entries).
+    """
+    if not dc_text:
+        return []
+    try:
+        devcontainer = json.loads(dc_text)
+    except ValueError:
+        return []
+    features = devcontainer.get("features", {})
+    if not isinstance(features, dict):
+        return []
+    entry = features.get(DevcontainerGenerator.APT_PACKAGES_FEATURE_URL)
+    if not isinstance(entry, dict):
+        return []
+    return [p.strip() for p in str(entry.get("packages", "")).split(",") if p.strip()]
+
+
+def _remove_stale_engine_volume(
+    repo_name: str, agent_tool: str, subprocess_env: Dict[str, str]
+) -> None:
+    """Best-effort removal of a podman-era docker volume after migration.
+
+    The managed ``docker-<repo>-<tool>`` volume of a harness that ran
+    the podman engine holds a podman graph root; the Docker daemon
+    cannot reuse that layout, so the volume is dead storage after the
+    engine migration. A failure (e.g. the volume is still in use by a
+    container that refused removal) degrades to a warning with the
+    manual remedy — never blocks the reconfigure.
+
+    Args:
+        repo_name: Repository name (managed docker volume name component).
+        agent_tool: Agent tool name (managed docker volume name component).
+        subprocess_env: Environment for the docker subprocess.
+    """
+    volume_name = managed_volume_name("docker", repo_name, agent_tool)
+    typer.secho(
+        "Migrated the docker feature off the podman engine; removing the "
+        f"stale podman storage volume '{volume_name}' (best-effort).",
+        fg=typer.colors.YELLOW,
+    )
+    try:
+        proc = subprocess.run(
+            ["docker", "volume", "rm", volume_name],
+            env=subprocess_env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        proc = None
+        typer.secho(
+            f"Warning: stale volume removal failed: {exc}. Remove it "
+            f"manually ('docker volume rm {volume_name}') or keep it as "
+            "dead storage.",
+            fg=typer.colors.YELLOW,
+        )
+    if proc is not None and proc.returncode != 0:
+        typer.secho(
+            "Warning: could not remove the stale podman volume: "
+            f"{proc.stderr.strip()}. Remove it manually once the container "
+            f"is gone ('docker volume rm {volume_name}'), or keep it as "
+            "dead storage.",
+            fg=typer.colors.YELLOW,
+        )
 
 
 @app.command(
@@ -2048,7 +2133,7 @@ def launch(
     # Caps-mode validation for docker-feature harnesses (single point,
     # before any devcontainer/compose subprocess and before the
     # ACP/plain split, so both launch paths are covered).
-    _validate_podman_caps_mode(
+    _validate_docker_caps_mode(
         compose_text, final_env, subprocess_env, repo_root.name, spec.name
     )
 
@@ -2127,7 +2212,7 @@ def launch(
         # Managed volumes interpolate this suffix into their names
         # (${OCF_SESSION_SUFFIX:-}), so each ACP session gets volumes
         # unique to its container name — concurrent sessions must never
-        # share mutable volumes (e.g. the podman graph root).
+        # share mutable volumes (e.g. the Docker engine data root).
         subprocess_env["OCF_SESSION_SUFFIX"] = f"_{acp}"
     else:
         # Plain launches always use the bare volume names, regardless of
@@ -2529,13 +2614,13 @@ def reconfigure(
         current_features = DevcontainerGenerator.detect(json.loads(dc_before))
     except (OSError, ValueError):
         current_features = []
-    podman_caps, remote_user = _detect_podman_caps_or_exit(
+    docker_caps, remote_user = _detect_docker_caps_or_exit(
         subprocess_env, "docker" in current_features, "reconfigure"
     )
 
     typer.echo("Checking feature configuration...")
     update_features(
-        config_dir, repo_root.name, spec.name, podman_caps=podman_caps, same=same
+        config_dir, repo_root.name, spec.name, docker_caps=docker_caps, same=same
     )
 
     # Enforce the derived REMOTE_USER unconditionally (no custom-value
@@ -2586,6 +2671,17 @@ def reconfigure(
                 fg=typer.colors.YELLOW,
                 err=True,
             )
+
+    # A harness migrated off the podman engine keeps its named docker
+    # volume full of podman graph-root content — a foreign layout the
+    # Docker daemon cannot reuse (fresh Docker content simply grows
+    # alongside the dead bytes otherwise). Remove the stale volume
+    # best-effort once, after the stale container is gone (a volume
+    # still in use cannot be removed).
+    if "podman" in _feature_apt_packages(dc_before) and "podman" not in (
+        _feature_apt_packages(dc_after)
+    ):
+        _remove_stale_engine_volume(repo_root.name, spec.name, subprocess_env)
 
     typer.secho("Reconfiguration complete!", fg=typer.colors.GREEN)
     if rebuild_reason is not None:

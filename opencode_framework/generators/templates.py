@@ -71,31 +71,32 @@ def ssh_file_mount_line(rel: str) -> str:
     return f"{SSH_FILE_MOUNT_PREFIX}{rel}:/home/${{REMOTE_USER}}/.ssh/{rel}:ro"
 
 
-# Container path of the docker feature's podman graph root in standard
-# mode (rootless outer daemon absent). The /usr/local/bin/docker wrapper
-# baked by PODMAN_DOCKERFILE_BLOCK always runs podman with HOME set to
-# /home/vscode (runuser when the agent is root), so this target is a
-# constant that must NOT follow REMOTE_USER.
-PODMAN_GRAPH_ROOT_TARGET = "/home/vscode/.local/share/containers"
+# Container path of the docker feature's data root in standard mode
+# (rootful outer daemon): Rootless Docker runs as the vscode account,
+# so the named volume mounts at the rootless data root. A constant
+# that must NOT follow REMOTE_USER - standard mode is always vscode.
+DOCKER_DATA_ROOT_TARGET = "/home/vscode/.local/share/docker"
 
-# Container path of the docker feature's podman graph root in caps mode
-# (rootless outer daemon detected): the agent is root and podman runs
-# rootful, whose default graph root is /var/lib/containers — no
-# ownership bake needed since root writes it.
-PODMAN_CAPS_GRAPH_ROOT_TARGET = "/var/lib/containers"
+# Container path of the docker feature's data root in caps mode
+# (rootless outer daemon): the agent is root and dockerd runs confined
+# by the outer rootlesskit userns, whose classic data root root writes
+# freely. Same target the pre-podman docker-in-docker harnesses used.
+DOCKER_CAPS_DATA_ROOT_TARGET = "/var/lib/docker"
 
 # Container path of the docker feature's Docker-compatible API socket.
-# The managed compose entrypoint binds `docker system service` (podman
-# under the hood, routed through the baked /usr/local/bin/docker
-# wrapper) here for the container's lifetime, so Docker-API clients
-# (docker-py, testcontainers) can drive the sandbox engine. The socket
-# lives in /tmp rather than /run because the standard-mode agent runs
-# as vscode and cannot bind under root-owned /run; the image instead
-# bakes a /var/run/docker.sock -> /tmp symlink (PODMAN_*_DOCKERFILE_
-# BLOCK), so default-path Docker clients work with zero configuration.
+# The daemon (dockerd in caps mode, dockerd-rootless.sh in standard
+# mode) is started by the baked ocf-dockerd-start script with
+# -H unix:///tmp/ocf-docker.sock for the container's lifetime. The
+# socket lives in /tmp rather than /run because the standard-mode agent
+# (vscode) cannot bind under root-owned /run; the image instead bakes
+# a /var/run/docker.sock -> /tmp/ocf-docker.sock symlink
+# (DOCKER_DOCKERFILE_BLOCK), so default-path Docker clients work with
+# zero configuration - and testcontainers-java, which prefers the
+# local unix socket over DOCKER_HOST, lands on the sandbox engine
+# deterministically.
 DOCKER_API_SOCKET_PATH = "/tmp/ocf-docker.sock"
 
-# Service log for the managed Docker API socket, next to the socket.
+# Service log for the docker daemon, next to the socket.
 DOCKER_API_SERVICE_LOG_PATH = "/tmp/ocf-docker.log"
 
 
@@ -103,15 +104,20 @@ def managed_entrypoint(binary: str, has_docker: bool) -> str:
     """Build the managed compose entrypoint for an agent binary.
 
     Without the docker feature the agent binary is the plain
-    entrypoint. With it, a ``/bin/sh -c`` wrapper starts the
-    Docker-compatible API service before exec-ing the agent:
+    entrypoint. With it, a ``/bin/sh -c`` wrapper delegates to the
+    baked ocf-dockerd-start script (see
+    DevcontainerGenerator.DOCKER_DOCKERFILE_BLOCK) before exec-ing the
+    agent. The script:
 
-    - ``rm -f`` clears a stale socket left by a hard container stop
-      (SIGKILL teardown cannot unlink it; the next bind would fail
-      with EADDRINUSE)
-    - the service is backgrounded and fails soft: the agent must
-      still start when the socket cannot (service errors land in
-      DOCKER_API_SERVICE_LOG_PATH)
+    - starts the Docker engine in the background (mode-aware:
+      ``dockerd`` as the root agent in caps mode, ``dockerd-rootless``
+      .sh`` as vscode in standard mode)
+    - clears a stale socket left by a hard container stop (SIGKILL
+      teardown cannot unlink it; the next bind would fail with
+      EADDRINUSE) and fails soft: the agent still starts when the
+      engine cannot come up (errors land in
+      DOCKER_API_SERVICE_LOG_PATH, the script warns after a bounded
+      readiness wait)
     - ``exec "${@:-BINARY}"`` forwards the compose command (launch
       passes ``<binary> [acp|serve args] [-- user args]``) and falls
       back to the bare binary when no command is present, matching
@@ -135,12 +141,7 @@ def managed_entrypoint(binary: str, has_docker: bool) -> str:
     """
     if not has_docker:
         return json.dumps([binary])
-    command = (
-        f"rm -f {DOCKER_API_SOCKET_PATH} && "
-        f"docker system service --time 0 unix://{DOCKER_API_SOCKET_PATH} "
-        f"> {DOCKER_API_SERVICE_LOG_PATH} 2>&1 & "
-        f'exec "$${{@:-{binary}}}"'
-    )
+    command = f'/usr/local/bin/ocf-dockerd-start && exec "$${{@:-{binary}}}"'
     return json.dumps(["/bin/sh", "-c", command, "--", binary])
 
 
@@ -160,39 +161,77 @@ DOCKER_HOST_LINE = "DOCKER_HOST=unix:///var/run/docker.sock"
 
 # Managed compose environment entry (6-space indent) rendered when the
 # docker feature is enabled. Points Docker-API clients (docker-py,
-# testcontainers) at the managed podman compat socket via the canonical
-# /var/run/docker.sock symlink, and short-circuits testcontainers'
-# host-network probing, which dereferences a HostConfig field podman's
-# /containers/json response never includes (upstream marshal bug). The
-# interpolated form keeps GRADLE_OPTS-style overrides: a custom
-# DOCKER_HOST set in the config .env (auto-loaded by compose next to the
-# compose file) or via launch -e/--env beats the pinned default, while
-# the entry itself never touches the host-side subprocess env. Managed
-# like the mount lines: fresh render and compose reconciler emit the
-# exact same string.
+# testcontainers) at the sandbox daemon via the canonical
+# /var/run/docker.sock symlink (the daemon binds /tmp/ocf-docker.sock;
+# the image bakes the symlink). Explicit and deterministic: with a real
+# dockerd the value is also simply correct for every client — unlike
+# the podman compat socket, where it additionally papered over
+# testcontainers' host-network probing. The interpolated form keeps
+# GRADLE_OPTS-style overrides: a custom DOCKER_HOST set in the config
+# .env (auto-loaded by compose next to the compose file) or via launch
+# -e/--env beats the pinned default, while the entry itself never
+# touches the host-side subprocess env. Managed like the mount lines:
+# fresh render and compose reconciler emit the exact same string.
 DOCKER_HOST_ENV_LINE = "      - DOCKER_HOST=${DOCKER_HOST:-unix:///var/run/docker.sock}"
 
+# Managed compose environment entry (6-space indent) rendered when the
+# docker feature is enabled. Pins testcontainers' Ryuk reaper to run
+# UNPRIVILEGED. Two reasons this must be pinned inside the sandbox:
+# (1) privileged inner containers cannot mount a fresh sysfs from
+# inside a user namespace (kernel rule; probed with both runc and crun:
+# "error mounting sysfs to rootfs at /sys: operation not permitted"),
+# and the same applies in standard mode, where the inner rootless
+# daemon adds another userns; (2) testcontainers-java defaults Ryuk to
+# privileged — an upstream SELinux workaround (Java default since
+# mid-2023; Go and .NET share the variable name, Python's Ryuk is
+# unprivileged by default and Node uses a different variable name).
+# Environment variables are testcontainers' top-priority configuration
+# source (env > ~/.testcontainers.properties > classpath), so the entry
+# wins regardless of any pre-existing user dotfile — no file mutation
+# needed. Interpolated like DOCKER_HOST_ENV_LINE: a custom value set in
+# the config .env or via launch -e/--env beats the pinned default.
+# Managed like the mount lines: fresh render and compose reconciler
+# emit the exact same string.
+TESTCONTAINERS_RYUK_ENV_LINE = (
+    "      - TESTCONTAINERS_RYUK_CONTAINER_PRIVILEGED="
+    "${TESTCONTAINERS_RYUK_CONTAINER_PRIVILEGED:-false}"
+)
+
 # Managed security block for the compose service (4-space indent). The
-# podman variant lifts Docker's default seccomp profile (crun inside a
-# non-privileged container needs syscalls denied by the default profile,
-# notably pivot_root) and passes /dev/fuse for fuse-overlayfs. Rootless
-# podman (REMOTE_USER=vscode) requires no cap_add. These lines are
-# managed: the template emits them for fresh inits and the compose
-# reconciler strips/re-injects the exact same strings, so they must stay
-# identical.
-PODMAN_SECURITY_LINES = [
+# Docker variant lifts Docker's default seccomp profile (runc inside a
+# non-privileged container needs syscalls denied by the default
+# profile, notably pivot_root for nested containers) and passes
+# /dev/fuse for the fuse-overlayfs storage-driver fallback of rootless
+# Docker. Standard mode (Rootless Docker as the vscode agent) requires
+# no cap_add. These lines are managed: the template emits them for
+# fresh inits and the compose reconciler strips/re-injects the exact
+# same strings, so they must stay identical.
+DOCKER_SECURITY_LINES = [
     "    security_opt:",
     "      - apparmor=unconfined",
     "      - seccomp=unconfined",
     "    devices:",
     "      - /dev/fuse:/dev/fuse",
 ]
-# Caps-mode variant (rootless outer daemon): same base block plus the two
-# capabilities rootful podman needs inside the sandbox — CAP_SYS_ADMIN so
-# crun can mount /proc at userns depth 1, CAP_NET_ADMIN for bridge
-# networking. Both stay scoped by the rootlesskit userns (never host
-# root). Managed exactly like PODMAN_SECURITY_LINES.
-PODMAN_CAPS_SECURITY_LINES = [
+# Caps-mode variant (rootless outer daemon): same base block plus the
+# three capabilities the root agent's dockerd needs inside the sandbox —
+# CAP_SYS_ADMIN so runc can mount /proc and the fresh cgroup2 at userns
+# depth 1, CAP_NET_ADMIN for bridge networking (iptables DNAT for
+# published ports), CAP_SYS_PTRACE so libnetwork can pin the network
+# namespace of NON-ROOT-USER containers: access to /proc/<pid>/ns/net
+# is governed by a ptrace access check (proc(5)) — allowed on uid match
+# or with CAP_SYS_PTRACE — and moby pre-creates such netns with a
+# short-lived helper process, bind-mounting its ns/net into
+# <exec-root>/netns/; without the cap every `--user <uid>` container
+# fails with "bind-mount /proc/<pid>/ns/net -> ...: permission denied"
+# (probed: root-user containers unaffected; images running as non-root
+# are the norm for databases). A native rootless dockerd has the full
+# cap set in its own userns, so this gap only exists in caps mode.
+# All three stay scoped by the rootlesskit userns (never host root);
+# a real privileged container is NOT needed — the engine runs as the
+# container root confined by the outer userns. Managed exactly like
+# DOCKER_SECURITY_LINES.
+DOCKER_CAPS_SECURITY_LINES = [
     "    security_opt:",
     "      - apparmor=unconfined",
     "      - seccomp=unconfined",
@@ -201,6 +240,7 @@ PODMAN_CAPS_SECURITY_LINES = [
     "    cap_add:",
     "      - SYS_ADMIN",
     "      - NET_ADMIN",
+    "      - SYS_PTRACE",
 ]
 BASE_SECURITY_LINES = [
     "    security_opt:",
@@ -692,7 +732,7 @@ class TemplateHandler:
         port_mappings: Optional[List[str]] = None,
         java_build_tools: Optional[List[str]] = None,
         agent_tool: str = DEFAULT_TOOL,
-        podman_caps: bool = False,
+        docker_caps: bool = False,
         ssh_files: Optional[List[str]] = None,
     ) -> str:
         """Render docker-compose template for the configured agent tool.
@@ -707,8 +747,8 @@ class TemplateHandler:
             java_build_tools: Enabled Java build tools (e.g., ["maven"], ["gradle"]).
                 Empty/None mounts no build-tool volumes.
             agent_tool: Agent tool name ("opencode" | "qwen" | "dsh")
-            podman_caps: Caps-mode selector for the docker feature —
-                switches the graph-root mount target and the security
+            docker_caps: Caps-mode selector for the docker feature —
+                switches the data-root mount target and the security
                 block to the caps variants (rootless outer daemon)
             ssh_files: ssh-feature allowlist of file paths relative to
                 the host ~/.ssh directory; empty/None mounts nothing
@@ -755,14 +795,12 @@ class TemplateHandler:
                 )
 
         if optional_features and "docker" in optional_features:
-            graph_root_target = (
-                PODMAN_CAPS_GRAPH_ROOT_TARGET
-                if podman_caps
-                else PODMAN_GRAPH_ROOT_TARGET
+            data_root_target = (
+                DOCKER_CAPS_DATA_ROOT_TARGET if docker_caps else DOCKER_DATA_ROOT_TARGET
             )
             additional_volume_mounts += (
                 f"\n      - {managed_volume_name('docker', repo_name, tool)}:"
-                f"{graph_root_target}"
+                f"{data_root_target}"
             )
 
         if host_ssh_dir_path("ssh" in (optional_features or [])) and ssh_files:
@@ -774,11 +812,11 @@ class TemplateHandler:
         # injection order byte for byte).
         additional_volume_mounts += f"\n{SSH_AGENT_MOUNT_LINE}"
         security_lines = (
-            (PODMAN_CAPS_SECURITY_LINES if podman_caps else PODMAN_SECURITY_LINES)
+            (DOCKER_CAPS_SECURITY_LINES if docker_caps else DOCKER_SECURITY_LINES)
             if optional_features and "docker" in optional_features
             else BASE_SECURITY_LINES
         )
-        podman_security = "\n".join(security_lines) + "\n"
+        docker_security = "\n".join(security_lines) + "\n"
 
         volume_keys = []
         if optional_features and "python" in optional_features:
@@ -801,10 +839,14 @@ class TemplateHandler:
             port_lines = "".join(f"      - {p}\n" for p in port_mappings)
             ports_section = f"    ports:\n{port_lines}"
 
-        # Managed environment entry pinning the sandbox-interior Docker
-        # API endpoint; docker-feature-gated (see DOCKER_HOST_ENV_LINE).
+        # Managed environment entries pinning the sandbox-interior Docker
+        # API endpoint and the unprivileged Ryuk reaper; both
+        # docker-feature-gated (see DOCKER_HOST_ENV_LINE and
+        # TESTCONTAINERS_RYUK_ENV_LINE). The Ryuk entry rides directly
+        # after DOCKER_HOST so the reconciler can re-inject the pair as
+        # one block (injection order must match byte for byte).
         docker_env_entry = (
-            f"\n{DOCKER_HOST_ENV_LINE}"
+            f"\n{DOCKER_HOST_ENV_LINE}\n{TESTCONTAINERS_RYUK_ENV_LINE}"
             if optional_features and "docker" in optional_features
             else ""
         )
@@ -822,7 +864,7 @@ class TemplateHandler:
             "{{OCF_REPO_ROOT_NAME}}": repo_root_name,
             "{{ADDITIONAL_VOLUME_MOUNTS}}": additional_volume_mounts,
             "{{TOP_LEVEL_VOLUMES_SECTION}}": top_level_volumes_section,
-            "{{PODMAN_SECURITY}}": podman_security,
+            "{{DOCKER_SECURITY}}": docker_security,
             "{{PORTS_SECTION}}": ports_section,
             "{{DOCKER_ENV_ENTRY}}": docker_env_entry,
             "{{SSH_AGENT_ENV_ENTRY}}": ssh_agent_env_entry,

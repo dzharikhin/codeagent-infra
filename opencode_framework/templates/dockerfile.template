@@ -15,5 +15,5 @@ RUN <<EOF
         echo "Home directory is already set to $TARGET_HOME."
     fi
 EOF
-{{PODMAN_SUPPORT}}
+{{DOCKER_SUPPORT}}
 {{AGENT_INSTALL}}

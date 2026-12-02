@@ -22,7 +22,7 @@ class GenerationContext:
     java_build_tools: List[str] = field(default_factory=list)
     ssh_files: List[str] = field(default_factory=list)
     agent_tool: str = DEFAULT_TOOL
-    podman_caps: bool = False
+    docker_caps: bool = False
 
 
 class FileGenerator(ABC):

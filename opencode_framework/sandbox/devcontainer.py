@@ -1,7 +1,7 @@
 """Devcontainer file generation and feature reconciliation."""
 
 import json
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from opencode_framework.agent.registry import DEFAULT_TOOL, ToolSpec, get_tool_spec
 from opencode_framework.generators.base import FileGenerator, GenerationContext
@@ -9,6 +9,29 @@ from opencode_framework.generators.templates import (
     DOCKER_API_SOCKET_PATH,
     TemplateHandler,
 )
+
+
+def _printf_script_stage(script_lines: Tuple[str, ...]) -> str:
+    """Render script lines into a Dockerfile ``RUN printf`` stage.
+
+    Each script line becomes one single-quoted ``printf '%s\\n'``
+    argument followed by a Dockerfile line continuation; ``%s`` emits
+    argument bytes verbatim (no escape interpretation), so backslashes
+    and dollar signs pass through untouched, and the quoting keeps the
+    build-time shell away from them. Script lines must not contain
+    single quotes — the callers are plain shell with double quotes
+    only, and the Dockerfile stage ends with ``sh -n`` as a belt-and-
+    suspenders syntax check.
+
+    Args:
+        script_lines: Lines of the script to bake.
+
+    Returns:
+        The ``RUN printf ... > <target>`` Dockerfile stage up to (not
+        including) the redirect target.
+    """
+    body = "".join(f"      '{line}' \\\n" for line in script_lines)
+    return f"RUN printf '%s\\n' \\\n{body}"
 
 
 class DevcontainerGenerator(FileGenerator):
@@ -19,191 +42,204 @@ class DevcontainerGenerator(FileGenerator):
     APT_PACKAGES_FEATURE_URL = "ghcr.io/devcontainers-extra/features/apt-packages:1"
     LEGACY_DIND_FEATURE_URL = "ghcr.io/devcontainers/features/docker-in-docker:2"
 
-    # Podman ships as plain apt packages merged into the base apt-packages
-    # feature (the one that also installs ripgrep). podman-docker provides
-    # the /usr/bin/docker shim; podman-compose (1.0.6) is the distro-paired
-    # compose provider for podman 4.9; fuse-overlayfs is the graph driver
-    # for rootless containers; uidmap provides newuidmap/newgidmap for user
-    # namespace id mapping; slirp4netns/passt handles rootless networking.
-    # nftables ships the nft binary netavark executes for its default
-    # nftables firewall backend — not a hard podman dependency, and
-    # without it every default-network run dies with `netavark: nftables
-    # error: unable to execute "nft"` (observed on the resolute base
-    # image; the hello-world acceptance check).
-    PODMAN_PACKAGES = (
-        "podman,podman-docker,podman-compose,fuse-overlayfs,"
-        "fuse3,uidmap,slirp4netns,passt,nftables"
+    # Docker ships as plain apt packages merged into the base
+    # apt-packages feature (the one that also installs ripgrep), keeping
+    # the engine distro-tracked instead of pulling a third-party repo
+    # with GPG keys into the image build. docker.io is the daemon+CLI
+    # (29.x on resolute; also provides dockerd-rootless.sh for standard
+    # mode); docker-compose-v2 and docker-buildx register the docker
+    # CLI plugins; rootlesskit, slirp4netns, passt and uidmap
+    # (newuidmap/newgidmap, setuid) are the Rootless Docker requirements
+    # for the standard-mode vscode agent; fuse-overlayfs/fuse3 cover the
+    # rootless storage-driver fallback (the security block passes
+    # /dev/fuse for exactly that). Validated on resolute with docker.io
+    # 29.1.3 / containerd 2.2.2 / runc 1.4.0.
+    DOCKER_PACKAGES = (
+        "docker.io,docker-compose-v2,docker-buildx,rootlesskit,"
+        "slirp4netns,passt,uidmap,fuse-overlayfs,fuse3,iptables"
     )
 
-    # Dockerfile slot rendered when the podman feature is enabled.
-    # Everything podman needs besides these lines is either a package
-    # (PODMAN_PACKAGES above) or auto-detected at runtime (verified with
-    # podman 4.9 / Ubuntu 24.04 inside a docker-default container; the
-    # base image default is now resolute, whose apt resolves podman 5.x —
-    # same containers.conf contract, smoke-test after distro jumps):
-    # cgroupfs manager and file events logger fall back automatically
-    # without systemd/journald, and `podman compose` finds a compose
-    # provider on PATH. One minimal /etc/containers/containers.conf IS
-    # baked anyway: the sandbox mounts /sys/fs/cgroup read-only, so
-    # cgroup creation must be disabled outright — the cgroupfs fallback
-    # alone still tries to create /libpod_parent and crun dies with
-    # `cgroup.subtree_control: Read-only file system` (validated
-    # manually: `docker run hello-world` fails without the key, works
-    # with `--cgroups=disabled`). `cgroups` must sit in the
-    # [containers] table, NOT [engine] (it is a containers.conf
-    # [containers]-table key; misplaced, podman never applies it).
-    # cgroup_manager and events_logger are pinned alongside so behavior
-    # no longer depends on the silent fallbacks; the storage driver
-    # stays auto-detected (overlay / fuse-overlayfs).
-    # Subuid/subgid ranges are assumed to be pre-allocated by user
-    # creation (stock login.defs makes useradd assign 100000:65536).
-    #   - nodocker sentinel: the shim checks it at runtime, but the
-    #     devcontainer CLI runs template stages before feature packages
-    #     install, so `mkdir -p` guards against /etc/containers being
-    #     absent until containers-common ships it
-    #   - /usr/local/bin/docker wrapper shadowing podman-docker's
-    #     /usr/bin/docker: podman itself has no "run as another user"
-    #     override (its rootful vs rootless path is decided by euid),
-    #     so a root agent is dropped to the vscode service account
-    #     (runuser: HOME switches to /home/vscode, other env vars such
-    #     as BUILDAH_ISOLATION survive) to keep podman on its validated
-    #     rootless path; non-root agents exec podman directly. The four
-    #     XDG base-directory vars are unset between runuser and podman:
-    #     the agent env pins them to /home/${REMOTE_USER}/... (root by
-    #     default), which would redirect podman's rootless graph root
-    #     away from the pinned volume; unset, podman falls back to
-    #     HOME-based defaults under /home/vscode. The vscode account is
-    #     assumed to exist already (created by the common-utils feature
-    #     on default harnesses, or by the base image); the wrapper fails
-    #     loudly if it does not. The build-time `command -v` assertion
-    #     fails the build if PATH resolution ever stops preferring
-    #     /usr/local/bin/docker over /usr/bin/docker. Consequence: the
-    #     docker graph-root named volume must be pinned to
-    #     /home/vscode/.local/share/containers (see
-    #     PODMAN_GRAPH_ROOT_TARGET in generators/templates.py)
-    #     regardless of REMOTE_USER, and that directory is baked
-    #     vscode-owned into the image so a fresh named volume's copy-up
-    #     inherits the ownership (an empty root-owned volume would leave
-    #     rootless podman unable to write its graph root).
-    #   - BUILDAH_ISOLATION=chroot for `docker build` inside the
-    #     container (default `oci` spawns a nested runtime which fails
-    #     under the sandbox's default seccomp profile)
-    PODMAN_DOCKERFILE_BLOCK = (
-        "RUN mkdir -p /etc/containers && touch /etc/containers/nodocker\n"
-        "RUN printf '%s\\n' \\\n"
-        "      '[containers]' \\\n"
-        "      'cgroups = \"disabled\"' \\\n"
-        "      '' \\\n"
-        "      '[engine]' \\\n"
-        "      'cgroup_manager = \"cgroupfs\"' \\\n"
-        "      'events_logger = \"file\"' \\\n"
-        "      > /etc/containers/containers.conf && \\\n"
-        "    grep -q 'cgroups = \"disabled\"' /etc/containers/containers.conf\n"
-        "RUN mkdir -p /home/vscode/.local/share/containers && \\\n"
-        "    chown vscode:vscode /home/vscode/.local/share/containers\n"
-        "RUN printf '%s\\n' \\\n"
-        "      '#!/bin/sh' \\\n"
-        '      \'[ "$(id -u)" = "0" ] && exec runuser -u vscode --'
-        " /usr/bin/env -u XDG_DATA_HOME -u XDG_CONFIG_HOME"
-        ' -u XDG_STATE_HOME -u XDG_CACHE_HOME /usr/bin/podman "$@"\' \\\n'
-        "      'exec /usr/bin/podman \"$@\"'"
-        " > /usr/local/bin/docker && \\\n"
-        "    chmod +x /usr/local/bin/docker && \\\n"
-        "    command -v docker | grep -q '^/usr/local/bin/docker$'\n"
-        # Default-path Docker compatibility: /var/run/docker.sock is a
-        # build-time symlink to the runtime-bound service socket (the
-        # agent, vscode in this mode, cannot bind under root-owned
-        # /run — see DOCKER_API_SOCKET_PATH), so default-path Docker
-        # clients (docker-py, testcontainers) work unconfigured.
-        f"RUN ln -sf {DOCKER_API_SOCKET_PATH} /var/run/docker.sock && \\\n"
-        "    test -L /var/run/docker.sock\n"
-        "ENV BUILDAH_ISOLATION=chroot"
+    # The engine-specific names of the pre-Docker (podman) package set,
+    # kept only as a migration marker: the reconfigure package refresh
+    # filters exactly these out and merges DOCKER_PACKAGES so the
+    # rebuilt image carries the Docker engine. The rootless extras
+    # (fuse-overlayfs, fuse3, uidmap, slirp4netns, passt) are shared by
+    # both engines and deliberately NOT stripped — a filter/re-add of
+    # shared names would reorder the list on every run and break the
+    # reconfigure byte-stability contract.
+    LEGACY_PODMAN_ENGINE_PACKAGES = "podman,podman-docker,podman-compose,nftables"
+
+    # Dockerfile slot rendered when the docker feature is enabled. ONE
+    # block for both daemon modes: the baked ocf-dockerd-start script
+    # branches on the agent uid at runtime, so the image is
+    # mode-independent and a daemon-mode flip never needs an image
+    # rebuild (compose and REMOTE_USER carry the whole mode delta).
+    #
+    # What the block bakes:
+    #   - /home/vscode/.local/share/docker, vscode-owned: the
+    #     standard-mode data root. Ownership matters because the data
+    #     root is a named volume and a fresh volume inherits copy-up
+    #     ownership from the image (an empty root-owned directory would
+    #     leave the rootless daemon unable to write its data root).
+    #   - /var/lib/docker: the caps-mode data root (root writes freely).
+    #   - /usr/local/bin/ocf-dockerd-start: the engine starter, shared
+    #     by the compose entrypoint (managed_entrypoint). Mode branches:
+    #
+    #     * caps mode (rootless outer daemon, agent root): the agent
+    #       already sits in the outer rootlesskit user namespace with a
+    #       full multi-uid map (uid_map: 0->host-user, 1..65536 -> its
+    #       subuid range), so dockerd running as that root is confined
+    #       by the same namespace - rootless from the host perspective,
+    #       never host root - without another rootlesskit layer
+    #       (a nested rootlesskit needs setuid newuidmap for multi-line
+    #       uid_map, which is EPERM at userns depth 1: probed, "write to
+    #       uid_map failed: Operation not permitted"). The sandbox
+    #       mounts /sys/fs/cgroup read-only and cgroup2 per-mount ro
+    #       cannot be remounted rw (EACCES), but a tmpfs shadow followed
+    #       by a fresh cgroup2 mount IS permitted and writable - so the
+    #       script remounts /proc/sys rw (rootful bridge networking
+    #       writes ip_forward et al; the inherited ro flag is the outer
+    #       rootless daemon legacy), shadows /sys/fs/cgroup, and then
+    #       does the one thing podman could not: enables the cgroup
+    #       controllers. runc (cgroupfs driver, no systemd here)
+    #       enables controllers in the cgroup-namespace root subtree_
+    #       control; the kernel no-internal-process rule blocks domain
+    #       controllers (memory) while any process lives in the root,
+    #       and once runc hit that wall it left /docker in threaded
+    #       mode and every resource-flagged docker run failed with
+    #       "cannot enter cgroupv2 /sys/fs/cgroup/docker with domain
+    #       controllers" (probed both ways). Relocating the sandbox
+    #       processes into a child cgroup FIRST keeps the root
+    #       process-free; +cpu +memory +pids then enable cleanly and
+    #       inner containers get real limits (verified: memory.max,
+    #       pids.max, cpu.max land in docker/<id>). Order is critical:
+    #       after a runc write has poisoned the state, process moves
+    #       themselves fail (EOPNOTSUPP) until the controllers are
+    #       disabled again. Every step is tolerant: without them plain
+    #       docker runs still work, limits are just ignored - the same
+    #       degraded state podman shipped (cgroups = "disabled").
+    #     * standard mode (rootful outer daemon, agent vscode): Rootless
+    #       Docker proper - dockerd-rootless.sh starts dockerd under
+    #       rootlesskit (pasta/slirp4netns networking) as the
+    #       unprivileged vscode account, the upstream-documented
+    #       pattern for running Docker inside an unprivileged container.
+    #       Needs the subuid/subgid ranges the base image useradd
+    #       already allocated, the setuid uidmap helpers and a writable
+    #       XDG_RUNTIME_DIR (rootlesskit state; /run is root-owned).
+    #
+    #   - /var/run/docker.sock -> /tmp/ocf-docker.sock symlink: the
+    #     daemon binds in /tmp (the standard-mode vscode agent cannot
+    #     bind under root-owned /run) while default-path Docker clients
+    #     keep working - and testcontainers-java, which prefers the
+    #     local unix socket over DOCKER_HOST (1.21 behavior, probed:
+    #     "Found Docker environment with local Unix socket"), lands on
+    #     the sandbox engine deterministically.
+    #   - Ryuk (testcontainers' reaper) runs UNPRIVILEGED via the
+    #     TESTCONTAINERS_RYUK_CONTAINER_PRIVILEGED compose environment
+    #     entry (TESTCONTAINERS_RYUK_ENV_LINE in generators/templates.py,
+    #     not here): privileged inner containers cannot mount a fresh
+    #     sysfs from inside a user namespace (kernel rule; probed with
+    #     both runc and crun). The entry is not baked by this block so
+    #     the image stays daemon-mode-independent and the value rides
+    #     the managed compose environment like DOCKER_HOST.
+    #   - storage driver stays auto-detected: overlay2 on the
+    #     volume-backed data root (caps mode, probed; also the rootless
+    #     default on kernels >= 5.11) with the fuse-overlayfs fallback
+    #     for older ones.
+    #   - Build-time assertions: sh -n validates the starter script
+    #     syntax, test -L the socket symlink (fail the build loudly if
+    #     either regresses).
+    #
+    # Validated end-to-end in a caps-mode sandbox (docker.io 29.1.3):
+    # docker run/build/compose, port publishing via iptables DNAT,
+    # user-defined networks (the allocator skips the sandbox subnet on
+    # its own - no --default-address-pool needed), embedded DNS by
+    # container name and alias, exec/logs/cp, resource limits, and the
+    # testcontainers suites: python 4.15 fully, java 2.0.5 fully (java
+    # 1.x is rejected by the daemon: Docker 29 dropped API < 1.44 and
+    # old docker-java speaks 1.32 - documented for users).
+    # The ocf-dockerd-start script, one entry per output line (see the
+    # block comment above for the design). Plain tuple plus the
+    # _printf_script_stage render below: hand-rolled printf-quoted
+    # literals are brittle across ~60 wrapped lines, and the render is
+    # byte-deterministic for the reconciler's strip/re-inject contract.
+    # Constraint inherited from the render: no single quotes in lines.
+    _DOCKER_STARTER_SCRIPT: Tuple[str, ...] = (
+        "#!/bin/sh",
+        "# OCF docker feature: start the Docker engine, wait for readiness,",
+        "# then return so the entrypoint can exec the agent. Fail-soft: the",
+        "# agent still starts when the daemon cannot; errors land in the log.",
+        "SOCKET=/tmp/ocf-docker.sock",
+        "LOG=/tmp/ocf-docker.log",
+        "PIDFILE=/tmp/ocf-dockerd.pid",
+        'rm -f "$SOCKET" "$PIDFILE"',
+        'if [ "$(id -u)" = "0" ]; then',
+        "  # Caps mode (rootless outer daemon): the agent is root inside the",
+        "  # outer rootlesskit userns, so dockerd runs confined by that",
+        "  # namespace too - rootless from the host perspective, without",
+        "  # another rootlesskit layer (nested newuidmap is EPERM at depth 1).",
+        "  mount -o remount,rw /proc/sys 2>/dev/null || true",
+        "  if mount -t tmpfs tmpfs /sys/fs/cgroup 2>/dev/null; then",
+        "    mount -t cgroup2 none /sys/fs/cgroup 2>/dev/null || true",
+        "  fi",
+        "  # Enable the cgroup controllers for inner containers: runc needs",
+        "  # the cgroup-ns root process-free (kernel no-internal-process",
+        "  # rule), so the sandbox processes relocate into a child cgroup",
+        "  # FIRST. Tolerant: without it plain runs still work, limits are",
+        "  # just ignored (the degraded state the retired engine shipped).",
+        "  if [ -w /sys/fs/cgroup/cgroup.procs ] && \\",
+        "    mkdir -p /sys/fs/cgroup/agent 2>/dev/null; then",
+        "    for p in $(cat /sys/fs/cgroup/cgroup.procs); do",
+        '      echo "$p" > /sys/fs/cgroup/agent/cgroup.procs \\',
+        "        2>/dev/null || true",
+        "    done",
+        "    echo +cpu +memory +pids > /sys/fs/cgroup/cgroup.subtree_control \\",
+        "      2>/dev/null || true",
+        "  fi",
+        "  dockerd \\",
+        "    --data-root=/var/lib/docker \\",
+        "    --exec-root=/tmp/ocf-docker-exec \\",
+        "    -H unix://$SOCKET \\",
+        "    --pidfile=$PIDFILE \\",
+        "    --exec-opt native.cgroupdriver=cgroupfs \\",
+        "    --log-level=warn > $LOG 2>&1 &",
+        "else",
+        "  # Standard mode (rootful outer daemon): Rootless Docker proper -",
+        "  # dockerd-rootless.sh (rootlesskit + pasta/slirp4netns) as vscode.",
+        "  XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/tmp/ocf-docker-xdg}",
+        "  export XDG_RUNTIME_DIR",
+        '  mkdir -p "$XDG_RUNTIME_DIR" 2>/dev/null || true',
+        '  chmod 700 "$XDG_RUNTIME_DIR" 2>/dev/null || true',
+        "  dockerd-rootless.sh \\",
+        "    --data-root=/home/vscode/.local/share/docker \\",
+        '    --exec-root="$XDG_RUNTIME_DIR/docker" \\',
+        "    -H unix://$SOCKET \\",
+        "    --pidfile=$PIDFILE \\",
+        "    --exec-opt native.cgroupdriver=cgroupfs \\",
+        "    --log-level=warn > $LOG 2>&1 &",
+        "fi",
+        "# Bounded readiness wait: the agent starts anyway after it.",
+        "i=0",
+        'while [ "$i" -lt 30 ]; do',
+        "  DOCKER_HOST=unix://$SOCKET /usr/bin/docker info >/dev/null 2>&1 \\",
+        "    && exit 0",
+        "  sleep 1",
+        "  i=$((i + 1))",
+        "done",
+        'echo "Warning: dockerd not ready within 30s; see $LOG" >&2',
+        "exit 0",
     )
 
-    # Dockerfile slot rendered when the podman feature is enabled AND the
-    # outer Docker daemon was detected as rootless (caps mode). Selected by
-    # GenerationContext.podman_caps, which init/reconfigure derive from
-    # detect_daemon_rootless (sandbox/runtime.py).
-    #
-    # Why caps mode exists: on rootless outer daemons, the standard mode's
-    # rootless-podman-inside path is structurally broken under rootlesskit
-    # nesting — multi-line uid_map needs setuid newuidmap, which is EPERM
-    # at userns depth 1 (`newuidmap: write to uid_map failed: EPERM`;
-    # single-line `unshare -Ur` works, so only the helper path is broken).
-    # It also violates the uid-consistency invariant: on rootless outer
-    # daemons only container root maps to the host developer, so the agent
-    # must run as root (REMOTE_USER=root) for project files to stay
-    # access-consistent between sandbox and host.
-    #
-    # The engine therefore follows the agent: rootful podman where the
-    # agent is root. Rootful podman needs two capabilities, both honored
-    # by rootless outer daemons (probed: CapEff 0xa80425fb → 0xa82435fb):
-    #   - CAP_SYS_ADMIN: lets crun mount /proc at userns depth 1 (depth-2
-    #     fresh unshare is kernel-denied; depth-1 works)
-    #   - CAP_NET_ADMIN: sets up bridge networking; the remaining blocker
-    #     was the read-only /proc/sys inherited from the outer rootless
-    #     daemon's proc mount (`crun: open /proc/sys/net/ipv4/
-    #     ping_group_range: Read-only file system`), which the root branch
-    #     fixes with a tolerant `mount -o remount,rw /proc/sys` (remount
-    #     is permitted at depth 1 with CAP_SYS_ADMIN; failure tolerated
-    #     so non-bridge commands never break on it)
-    # Both caps stay scoped by the rootlesskit userns — never host root;
-    # caps mode is strictly narrower than `privileged: true` (2 caps vs
-    # 41, no host device tree, no module loading).
-    #
-    # Differences vs the standard block:
-    #   - no `runuser`, no XDG unsetting, no vscode anywhere: the root
-    #     agent execs podman directly on its rootful path; a non-root
-    #     agent (defensive branch) gets plain rootless podman
-    #   - /etc/containers/containers.conf IS baked (rootful podman in the
-    #     sandbox needs the probed fallbacks: cgroupfs manager, file
-    #     events logger, cgroups disabled — none auto-detectable without
-    #     systemd/journald). The storage driver stays auto-detected:
-    #     rootful podman mounts real overlay (docker info inside the
-    #     sandbox showed graphDriverName: overlay while the vfs pin was
-    #     present — [storage] is not a containers.conf table, driver
-    #     config lives in storage.conf — so the pin was a silent no-op
-    #     and is dropped). `cgroups` is a
-    #     [containers]-table key, NOT [engine]: misplaced under [engine],
-    #     podman never applies it and every run dies on the sandbox's
-    #     read-only /sys/fs/cgroup (`crun: ... cgroup.subtree_control:
-    #     Read-only file system`; validated manually — `docker run
-    #     hello-world` needs exactly this key to work flagless). The
-    #     conf RUN only asserts the conf bake; the `command -v docker`
-    #     PATH assertion lives in the wrapper RUN below it because the
-    #     wrapper must exist before `command -v docker` can resolve to it
-    #   - no graph-root ownership bake: the rootful graph root defaults
-    #     to /var/lib/containers and root writes it freely (see
-    #     PODMAN_CAPS_GRAPH_ROOT_TARGET in generators/templates.py)
-    #   - BUILDAH_ISOLATION=chroot kept: proven and avoids the nested-OCI
-    #     runtime fragility under the sandbox's seccomp profile
-    PODMAN_CAPS_DOCKERFILE_BLOCK = (
-        "RUN mkdir -p /etc/containers && touch /etc/containers/nodocker\n"
-        "RUN printf '%s\\n' \\\n"
-        "      '[containers]' \\\n"
-        "      'cgroups = \"disabled\"' \\\n"
-        "      '' \\\n"
-        "      '[engine]' \\\n"
-        "      'cgroup_manager = \"cgroupfs\"' \\\n"
-        "      'events_logger = \"file\"' \\\n"
-        "      > /etc/containers/containers.conf && \\\n"
-        "    grep -q 'cgroups = \"disabled\"' /etc/containers/containers.conf\n"
-        "RUN printf '%s\\n' \\\n"
-        "      '#!/bin/sh' \\\n"
-        '      \'[ "$(id -u)" = "0" ] && {'
-        " mount -o remount,rw /proc/sys 2>/dev/null || true;"
-        ' exec /usr/bin/podman "$@"; }\' \\\n'
-        "      'exec /usr/bin/podman \"$@\"'"
-        " > /usr/local/bin/docker && \\\n"
-        "    chmod +x /usr/local/bin/docker && \\\n"
-        "    command -v docker | grep -q '^/usr/local/bin/docker$'\n"
-        # Default-path Docker compatibility, caps mode too: same
-        # build-time /var/run/docker.sock symlink (root binds /tmp fine
-        # here, but the symlink keeps default-path clients working
-        # uniformly across both daemon modes).
-        f"RUN ln -sf {DOCKER_API_SOCKET_PATH} /var/run/docker.sock && \\\n"
-        "    test -L /var/run/docker.sock\n"
-        "ENV BUILDAH_ISOLATION=chroot"
+    DOCKER_DOCKERFILE_BLOCK = (
+        "RUN mkdir -p /home/vscode/.local/share/docker && \\\n"
+        "    chown vscode:vscode /home/vscode/.local/share/docker\n"
+        "RUN mkdir -p /var/lib/docker\n"
+        + _printf_script_stage(_DOCKER_STARTER_SCRIPT)
+        + "      > /usr/local/bin/ocf-dockerd-start && \\\n"
+        "    chmod +x /usr/local/bin/ocf-dockerd-start && \\\n"
+        "    sh -n /usr/local/bin/ocf-dockerd-start\n"
+        + f"RUN ln -sf {DOCKER_API_SOCKET_PATH} /var/run/docker.sock && \\\n"
+        "    test -L /var/run/docker.sock"
     )
 
     FEATURE_URL_MAP: dict = {
@@ -262,13 +298,12 @@ class DevcontainerGenerator(FileGenerator):
     def _build_dockerfile_initializer(
         agent_tool: str = DEFAULT_TOOL,
         optional_features: Optional[List[str]] = None,
-        podman_caps: bool = False,
     ) -> str:
         """Build the initializeCommand for Dockerfile generation.
 
         Loads the dockerfile template, injects the tool's install block
-        into the {{AGENT_INSTALL}} slot and the podman engine setup into
-        the {{PODMAN_SUPPORT}} slot, and wraps the content in a quoted
+        into the {{AGENT_INSTALL}} slot and the Docker engine setup into
+        the {{DOCKER_SUPPORT}} slot, and wraps the content in a quoted
         heredoc that writes the Dockerfile into the tool's config
         directory (workspace-relative at initializeCommand runtime).
         The quoted delimiter keeps the content byte-for-byte verbatim —
@@ -276,16 +311,17 @@ class DevcontainerGenerator(FileGenerator):
         A ``mkdir -p`` guard ensures the gitignored ``runtime_data/``
         exists on config worktrees recreated from a pushed branch.
 
+        The engine block is mode-independent (the baked
+        ocf-dockerd-start script branches on the agent uid at runtime),
+        so a daemon-mode flip never changes the rendered Dockerfile and
+        the image does not need a rebuild: compose and REMOTE_USER carry
+        the whole mode delta.
+
         Args:
             agent_tool: Agent tool name ("opencode" | "qwen" | "dsh")
             optional_features: Enabled optional features; the docker
-                feature renders the podman Dockerfile block, others drop
+                feature renders the Docker Dockerfile block, others drop
                 the slot line
-            podman_caps: Caps-mode selector for the docker feature —
-                True renders PODMAN_CAPS_DOCKERFILE_BLOCK (rootful
-                podman for a root agent, for rootless outer daemons),
-                False renders the standard PODMAN_DOCKERFILE_BLOCK
-                (rootless podman via the vscode delegation wrapper)
 
         Returns:
             Shell command string for initializeCommand
@@ -300,17 +336,12 @@ class DevcontainerGenerator(FileGenerator):
         else:
             dockerfile_content = dockerfile_content.replace("\n{{AGENT_INSTALL}}", "")
         if optional_features and "docker" in optional_features:
-            podman_block = (
-                DevcontainerGenerator.PODMAN_CAPS_DOCKERFILE_BLOCK
-                if podman_caps
-                else DevcontainerGenerator.PODMAN_DOCKERFILE_BLOCK
-            )
             dockerfile_content = dockerfile_content.replace(
-                "{{PODMAN_SUPPORT}}\n",
-                podman_block + "\n",
+                "{{DOCKER_SUPPORT}}\n",
+                DevcontainerGenerator.DOCKER_DOCKERFILE_BLOCK + "\n",
             )
         else:
-            dockerfile_content = dockerfile_content.replace("{{PODMAN_SUPPORT}}\n", "")
+            dockerfile_content = dockerfile_content.replace("{{DOCKER_SUPPORT}}\n", "")
         return (
             f"mkdir -p {spec.config_dirname}/runtime_data"
             f" && cat > {spec.config_dirname}/runtime_data/Dockerfile"
@@ -360,7 +391,7 @@ class DevcontainerGenerator(FileGenerator):
             "initializeCommand", ""
         ):
             devcontainer["initializeCommand"] = self._build_dockerfile_initializer(
-                ctx.agent_tool, ctx.optional_features, ctx.podman_caps
+                ctx.agent_tool, ctx.optional_features
             )
 
         return devcontainer
@@ -443,7 +474,7 @@ class DevcontainerGenerator(FileGenerator):
         """
         if key == "docker":
             DevcontainerGenerator._merge_apt_packages(
-                features, DevcontainerGenerator.PODMAN_PACKAGES.split(",")
+                features, DevcontainerGenerator.DOCKER_PACKAGES.split(",")
             )
             return
         url = DevcontainerGenerator.FEATURE_URL_MAP.get(key)
@@ -461,7 +492,7 @@ class DevcontainerGenerator(FileGenerator):
         """
         if key == "docker":
             DevcontainerGenerator._filter_apt_packages(
-                features, DevcontainerGenerator.PODMAN_PACKAGES.split(",")
+                features, DevcontainerGenerator.DOCKER_PACKAGES.split(",")
             )
             return
         url = DevcontainerGenerator.FEATURE_URL_MAP.get(key)
@@ -522,9 +553,10 @@ class DevcontainerGenerator(FileGenerator):
     def detect(cls, devcontainer: dict) -> List[str]:
         """Detect currently-enabled optional features.
 
-        The legacy ``docker-in-docker`` feature URL (pre-podman
-        harnesses) is reported as the ``docker`` feature so the feature
-        menu and reconcilers treat old configs as docker-enabled.
+        The legacy ``docker-in-docker`` feature URL (pre-Docker
+        harnesses) and the old podman package set (pre-Docker engines)
+        are reported as the ``docker`` feature so the feature menu and
+        reconcilers treat old configs as docker-enabled.
 
         Args:
             devcontainer: Parsed devcontainer.json content
@@ -541,7 +573,11 @@ class DevcontainerGenerator(FileGenerator):
             if isinstance(entry, dict)
             else []
         )
-        has_docker = cls.LEGACY_DIND_FEATURE_URL in features or ("podman" in packages)
+        has_docker = (
+            cls.LEGACY_DIND_FEATURE_URL in features
+            or "podman" in packages
+            or "docker.io" in packages
+        )
         if has_docker and "docker" not in detected:
             detected.append("docker")
         # The ssh feature has no devcontainer footprint (the ssh binary
@@ -594,15 +630,14 @@ class DevcontainerGenerator(FileGenerator):
     def migrate_legacy_dind(
         cls, devcontainer: dict, active_features: List[str]
     ) -> bool:
-        """Migrate the legacy docker-in-docker feature key to podman.
+        """Migrate the legacy docker-in-docker feature key to packages.
 
-        Pre-podman harnesses carry the upstream ``docker-in-docker:2``
+        Pre-Docker harnesses carry the upstream ``docker-in-docker:2``
         feature; detect() reports it as the ``docker`` feature. The
-        stale key is removed and, when docker stays active, the podman
+        stale key is removed and, when docker stays active, the Docker
         apt packages are merged into the base apt-packages feature so
-        the rebuilt image carries the podman engine instead of the dead
-        inner Docker daemon. A harness with docker deselected keeps the
-        key removal only.
+        the rebuilt image carries the Docker engine. A harness with
+        docker deselected keeps the key removal only.
 
         Args:
             devcontainer: Parsed devcontainer.json content (mutated)

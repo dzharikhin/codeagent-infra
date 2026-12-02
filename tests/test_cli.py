@@ -409,7 +409,7 @@ class TestReconfigure:
         calls = {}
 
         def fake_update(
-            config_dir, repo_name, agent_tool, podman_caps=False, same=False
+            config_dir, repo_name, agent_tool, docker_caps=False, same=False
         ):
             calls["args"] = (config_dir, repo_name, agent_tool)
             return False
@@ -434,7 +434,7 @@ class TestReconfigure:
         calls: dict = {}
 
         def fake_update(
-            config_dir, repo_name, agent_tool, podman_caps=False, same=False
+            config_dir, repo_name, agent_tool, docker_caps=False, same=False
         ):
             calls["same"] = same
             return False
@@ -575,7 +575,7 @@ class TestReconfigure:
         calls = {}
 
         def fake_update(
-            config_dir, repo_name, agent_tool, podman_caps=False, same=False
+            config_dir, repo_name, agent_tool, docker_caps=False, same=False
         ):
             calls["args"] = (config_dir, repo_name, agent_tool)
             return False
@@ -3310,8 +3310,8 @@ class TestInitCapsModeDetection:
         generated: dict = {}
         worktree_calls: list = []
 
-        def fake_generate(self, repo_root, wizard_result, podman_caps=False):
-            generated["podman_caps"] = podman_caps
+        def fake_generate(self, repo_root, wizard_result, docker_caps=False):
+            generated["docker_caps"] = docker_caps
             config_dir = repo_root / ".opencode"
             config_dir.mkdir(exist_ok=True)
             # Generation writes .env fresh from the template
@@ -3354,7 +3354,7 @@ class TestInitCapsModeDetection:
 
     def test_rootless_daemon_derives_root_and_caps(self, tmp_path, monkeypatch):
         """Rootless detection prints the caps status line, generates with
-        podman_caps=True and keeps REMOTE_USER=root."""
+        docker_caps=True and keeps REMOTE_USER=root."""
         app_module, generated, _ = self._patch_init_deps(
             monkeypatch, tmp_path, True, ["docker"]
         )
@@ -3363,16 +3363,17 @@ class TestInitCapsModeDetection:
 
         assert result.exit_code == 0
         assert (
-            "Docker daemon: rootless → caps mode (SYS_ADMIN, NET_ADMIN), "
-            "REMOTE_USER=root" in result.output
+            "Docker daemon: rootless → caps mode (SYS_ADMIN, NET_ADMIN, "
+            "SYS_PTRACE; docker engine inside the userns), REMOTE_USER=root"
+            in result.output
         )
-        assert generated["podman_caps"] is True
+        assert generated["docker_caps"] is True
         env_text = (tmp_path / ".opencode" / ".env").read_text()
         assert "REMOTE_USER=root" in env_text
 
     def test_rootful_daemon_derives_vscode_standard(self, tmp_path, monkeypatch):
         """Rootful detection prints the standard status line, generates
-        with podman_caps=False and rewrites REMOTE_USER to vscode after
+        with docker_caps=False and rewrites REMOTE_USER to vscode after
         generation."""
         app_module, generated, _ = self._patch_init_deps(
             monkeypatch, tmp_path, False, ["docker"]
@@ -3382,10 +3383,10 @@ class TestInitCapsModeDetection:
 
         assert result.exit_code == 0
         assert (
-            "Docker daemon: rootful → standard mode (no caps), "
-            "REMOTE_USER=vscode" in result.output
+            "Docker daemon: rootful → standard mode (no caps, rootless "
+            "docker as vscode), REMOTE_USER=vscode" in result.output
         )
-        assert generated["podman_caps"] is False
+        assert generated["docker_caps"] is False
         env_text = (tmp_path / ".opencode" / ".env").read_text()
         assert "REMOTE_USER=vscode" in env_text
         assert "REMOTE_USER=root" not in env_text
@@ -3421,7 +3422,7 @@ class TestInitCapsModeDetection:
 
         assert result.exit_code == 0
         assert "Warning: could not detect the Docker daemon mode" in result.output
-        assert generated["podman_caps"] is False
+        assert generated["docker_caps"] is False
         env_text = (tmp_path / ".opencode" / ".env").read_text()
         assert "REMOTE_USER=root" in env_text
         assert "Updated .opencode/.env" not in result.output
@@ -3445,6 +3446,7 @@ class TestLaunchCapsModeValidation:
                 "    cap_add:\n"
                 "      - SYS_ADMIN\n"
                 "      - NET_ADMIN\n"
+                "      - SYS_PTRACE\n"
             )
             target = "/var/lib/containers"
         else:

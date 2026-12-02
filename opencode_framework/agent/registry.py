@@ -411,8 +411,8 @@ def managed_volume_name(prefix: str, repo_name: str, tool: str) -> str:
     """Compose managed volume name, tool-suffixed.
 
     Each tool gets its own volumes so two agents can run concurrently
-    on the same repo without sharing mutable state (e.g. the podman
-    graph root must never be shared between concurrent containers).
+    on the same repo without sharing mutable state (e.g. the Docker
+    engine data root must never be shared between concurrent daemons).
     """
     return f"{prefix}-{repo_name}-{tool}"
 

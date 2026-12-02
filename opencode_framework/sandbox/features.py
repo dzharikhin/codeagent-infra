@@ -517,7 +517,7 @@ def update_features(
     config_dir: Path,
     repo_name: str,
     agent_tool: str,
-    podman_caps: bool = False,
+    docker_caps: bool = False,
     same: bool = False,
 ) -> bool:
     """Reconcile devcontainer features across a rebuild.
@@ -533,11 +533,12 @@ def update_features(
     ``reconfigure`` instead of freezing at harness-creation time. The
     Dockerfile-generating
         ``initializeCommand`` is always re-rendered from current framework
-        code so image-level fixes (podman engine setup, containers.conf
-        changes, the managed podman package list) propagate through
-        ``reconfigure`` instead of freezing at
-        harness-creation time; legacy feature keys (docker-in-docker:2) are
-    migrated to the podman representation. The .env is always
+        code so image-level fixes (the Docker engine setup, the
+        ocf-dockerd-start starter script, the managed Docker package
+        list) propagate through ``reconfigure`` instead of freezing at
+        harness-creation time; legacy feature keys (docker-in-docker:2)
+    are migrated to the Docker representation, and the retired podman
+    package set is swapped for the Docker packages. The .env is always
     reconciled (host dotfile mirror paths, managed GRADLE_OPTS lines,
     legacy DOCKER_HOST migration, the v2 auth-stub pin for
     non-mirroring tools) to match the final feature selection
@@ -557,9 +558,8 @@ def update_features(
         agent_tool: Agent tool name ("opencode" | "qwen" | "dsh"); drives the
             tool-suffixed volume names and entrypoint binary written by
             the compose reconciler
-        podman_caps: Caps-mode selector for the docker feature, forwarded
-            to the compose reconciler and the Dockerfile initializer
-            (rootless outer daemon detection)
+        docker_caps: Caps-mode selector for the docker feature, forwarded
+            to the compose reconciler (rootless outer daemon detection)
         same: Force the non-interactive path even on a TTY (the
             ``reconfigure --same`` mode): keep the detected selection,
             skip all prompts, still reconcile
@@ -669,20 +669,28 @@ def update_features(
             java_build_tools=new_java_build_tools,
         )
 
-    # Refresh the managed podman package list whenever the docker feature
-    # stays active, even with an unchanged selection: package-level image
-    # fixes (e.g. nftables for netavark) must propagate via reconfigure
-    # instead of freezing at harness-creation time. The merge is
-    # idempotent and preserves unrelated/custom packages.
+    # Refresh the managed Docker package list and swap out the retired
+    # podman engine packages whenever the docker feature stays active,
+    # even with an unchanged selection: package-level and engine-level
+    # image fixes must propagate via reconfigure instead of freezing at
+    # harness-creation time. Only the engine-specific podman names are
+    # filtered (the shared rootless extras keep their positions —
+    # stripping and re-appending them would reorder the list on every
+    # run and break byte-stability); the merge is idempotent and
+    # preserves unrelated/custom packages (ripgrep).
     if "docker" in new_features:
         raw_features = devcontainer.setdefault("features", {})
         if isinstance(raw_features, dict):
+            DevcontainerGenerator._filter_apt_packages(
+                raw_features,
+                DevcontainerGenerator.LEGACY_PODMAN_ENGINE_PACKAGES.split(","),
+            )
             DevcontainerGenerator._add_one_feature(raw_features, "docker")
 
-    # Migrate the legacy docker-in-docker feature key (pre-podman
+    # Migrate the legacy docker-in-docker feature key (pre-Docker
     # harnesses): detect() reports it as "docker", but the stale key
-    # must leave the features dict and the podman packages must be
-    # merged for the rebuilt image to carry the podman engine.
+    # must leave the features dict and the Docker packages must be
+    # merged for the rebuilt image to carry the Docker engine.
     legacy_migrated = DevcontainerGenerator.migrate_legacy_dind(
         devcontainer, new_features
     )
@@ -693,7 +701,7 @@ def update_features(
     # serialized content differs — feature changes, legacy migration, or
     # an initializer drift from an older framework version).
     initializer = DevcontainerGenerator._build_dockerfile_initializer(
-        agent_tool, new_features, podman_caps
+        agent_tool, new_features
     )
     devcontainer["initializeCommand"] = initializer
     new_dc_text = json.dumps(devcontainer, indent=2) + "\n"
@@ -768,7 +776,7 @@ def update_features(
             port_mappings=new_ports,
             java_build_tools=new_java_build_tools,
             agent_tool=agent_tool,
-            podman_caps=podman_caps,
+            docker_caps=docker_caps,
             ssh_files=new_ssh_files,
         )
         if reconciled != compose_text:

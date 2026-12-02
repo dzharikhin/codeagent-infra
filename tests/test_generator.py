@@ -2,7 +2,6 @@
 
 import json
 import subprocess
-import tomllib
 from pathlib import Path
 
 from opencode_framework.agent.registry import DSH_TOOL_SPEC, get_tool_spec
@@ -96,7 +95,7 @@ class TestAddOptionalFeatures:
     """Tests for optional feature addition."""
 
     def test_docker_feature(self):
-        """Docker feature should merge podman packages into the apt-packages feature."""
+        """Docker feature should merge Docker packages into the apt-packages feature."""
         features = {
             "ghcr.io/devcontainers-extra/features/apt-packages:1": {
                 "packages": "ripgrep"
@@ -106,9 +105,11 @@ class TestAddOptionalFeatures:
         apt = features["ghcr.io/devcontainers-extra/features/apt-packages:1"]
         pkgs = apt["packages"].split(",")
         assert "ripgrep" in pkgs
-        assert "podman" in pkgs
-        assert "podman-docker" in pkgs
-        assert "nftables" in pkgs
+        assert "docker.io" in pkgs
+        assert "docker-compose-v2" in pkgs
+        assert "docker-buildx" in pkgs
+        assert "rootlesskit" in pkgs
+        assert "iptables" in pkgs
 
     def test_python_feature(self):
         """Python feature should add Python feature."""
@@ -176,51 +177,62 @@ class TestDevcontainerGenerator:
         common_utils = features["ghcr.io/devcontainers/features/common-utils:2"]
         assert "installPackages" not in common_utils
 
-    def test_podman_block_bakes_docker_wrapper(self):
-        """Podman block should bake the /usr/local/bin/docker wrapper
-        that drops root agents to the (pre-existing) vscode account,
-        unsetting the agent's XDG vars so podman's rootless graph root
-        stays under /home/vscode."""
-        block = DevcontainerGenerator.PODMAN_DOCKERFILE_BLOCK
-        assert "mkdir -p /etc/containers && touch /etc/containers/nodocker" in block
-        assert "useradd" not in block
-        assert "runuser -u vscode -- /usr/bin/env" in block
-        assert "-u XDG_DATA_HOME -u XDG_CONFIG_HOME" in block
-        assert "-u XDG_STATE_HOME -u XDG_CACHE_HOME" in block
-        assert 'XDG_CACHE_HOME /usr/bin/podman "$@"' in block
-        assert "exec /usr/bin/podman" in block
-        assert "> /usr/local/bin/docker" in block
-        assert "command -v docker | grep -q '^/usr/local/bin/docker$'" in block
-        assert "ENV BUILDAH_ISOLATION=chroot" in block
+    def test_docker_block_bakes_starter_script(self):
+        """The Docker block bakes the mode-aware ocf-dockerd-start
+        engine starter (caps branch: dockerd as the container root with
+        the cgroup relocation dance; standard branch: Rootless Docker
+        via dockerd-rootless.sh as vscode), both data roots and the
+        default-path socket symlink."""
+        block = DevcontainerGenerator.DOCKER_DOCKERFILE_BLOCK
+        # Both data roots (mode-independent image): the vscode one
+        # ownership-correct for fresh-volume copy-up, the caps one plain.
+        assert (
+            "mkdir -p /home/vscode/.local/share/docker && \\\n"
+            "    chown vscode:vscode /home/vscode/.local/share/docker"
+        ) in block
+        assert "RUN mkdir -p /var/lib/docker" in block
+        # Starter script: mode dispatch on the agent uid.
+        assert 'if [ "$(id -u)" = "0" ]; then' in block
+        # Caps branch: the /proc/sys remount, the tmpfs+cgroup2 shadow,
+        # the process relocation and the controller enable, then dockerd.
+        assert "mount -o remount,rw /proc/sys 2>/dev/null || true" in block
+        assert "mount -t tmpfs tmpfs /sys/fs/cgroup 2>/dev/null" in block
+        assert "mount -t cgroup2 none /sys/fs/cgroup 2>/dev/null || true" in block
+        assert "mkdir -p /sys/fs/cgroup/agent 2>/dev/null" in block
+        assert (
+            "echo +cpu +memory +pids > /sys/fs/cgroup/cgroup.subtree_control" in block
+        )
+        assert "--data-root=/var/lib/docker" in block
+        assert "--exec-opt native.cgroupdriver=cgroupfs" in block
+        assert "-H unix://$SOCKET" in block
+        # Standard branch: Rootless Docker as vscode.
+        assert "dockerd-rootless.sh" in block
+        assert "--data-root=/home/vscode/.local/share/docker" in block
+        assert "XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/tmp/ocf-docker-xdg}" in block
+        # Ryuk must run unprivileged (privileged inner containers cannot
+        # mount sysfs in a userns) — but via the managed compose
+        # environment entry (TESTCONTAINERS_RYUK_ENV_LINE), NOT by
+        # mutating the user's persistent $HOME dotfile from the script.
+        assert "testcontainers.properties" not in block
+        assert "$HOME" not in block
+        # Bounded fail-soft readiness wait.
+        assert 'while [ "$i" -lt 30 ]; do' in block
+        assert "docker info >/dev/null 2>&1" in block
+        # The script lands at its managed path with a syntax assertion.
+        assert "> /usr/local/bin/ocf-dockerd-start" in block
+        assert "sh -n /usr/local/bin/ocf-dockerd-start" in block
+        # No leftovers from the podman engine.
+        assert "podman" not in block
+        assert "BUILDAH_ISOLATION" not in block
+        assert "containers.conf" not in block
         # Default-path Docker compatibility: baked /var/run/docker.sock
-        # symlink to the runtime-bound service socket.
+        # symlink to the runtime-bound daemon socket.
         assert "RUN ln -sf /tmp/ocf-docker.sock /var/run/docker.sock" in block
         assert "test -L /var/run/docker.sock" in block
-        # Minimal containers.conf bake: cgroup creation must be disabled
-        # (the sandbox's /sys/fs/cgroup is read-only), engine fallbacks
-        # pinned, storage driver stays auto-detected (no vfs pin).
-        assert "'[containers]'" in block
-        assert "'cgroups = \"disabled\"'" in block
-        assert "'[engine]'" in block
-        assert "'cgroup_manager = \"cgroupfs\"'" in block
-        assert "'events_logger = \"file\"'" in block
-        assert (
-            "grep -q 'cgroups = \"disabled\"' /etc/containers/containers.conf" in block
-        )
-        assert 'driver = "vfs"' not in block
 
-    def test_podman_block_bakes_graph_root_ownership(self):
-        """Graph-root directory must be baked vscode-owned so a fresh
-        named volume's copy-up inherits that ownership."""
-        block = DevcontainerGenerator.PODMAN_DOCKERFILE_BLOCK
-        assert (
-            "mkdir -p /home/vscode/.local/share/containers && \\\n"
-            "    chown vscode:vscode /home/vscode/.local/share/containers"
-        ) in block
-
-    def test_podman_block_rendered_when_docker_enabled(self, tmp_path: Path):
+    def test_docker_block_rendered_when_docker_enabled(self, tmp_path: Path):
         """Dockerfile written by initializeCommand should contain the
-        wrapper only when the docker feature is enabled."""
+        engine starter only when the docker feature is enabled."""
         for feats, present in ((["docker"], True), ([], False)):
             (tmp_path / ".opencode").mkdir(exist_ok=True)
             ctx = _make_generation_context(tmp_path, optional_features=feats)
@@ -229,8 +241,27 @@ class TestDevcontainerGenerator:
             initialize = json.loads(
                 (tmp_path / ".opencode" / "devcontainer.json").read_text()
             )["initializeCommand"]
-            assert ("runuser -u vscode" in initialize) is present
-            assert ("/usr/local/bin/docker" in initialize) is present
+            assert ("ocf-dockerd-start" in initialize) is present
+
+    def test_initializer_is_mode_independent(self, tmp_path: Path):
+        """The Dockerfile content must not depend on the daemon mode:
+        the starter script branches at runtime, so a mode flip needs no
+        image rebuild (reconfigure then only touches compose and
+        REMOTE_USER)."""
+        inits = []
+        for caps in (False, True):
+            (tmp_path / ".opencode").mkdir(exist_ok=True)
+            ctx = _make_generation_context(
+                tmp_path, optional_features=["docker"], docker_caps=caps
+            )
+            gen = DevcontainerGenerator()
+            gen.generate(ctx)
+            inits.append(
+                json.loads((tmp_path / ".opencode" / "devcontainer.json").read_text())[
+                    "initializeCommand"
+                ]
+            )
+        assert inits[0] == inits[1]
 
     def test_initializer_heredoc_roundtrip(self, tmp_path: Path):
         """initializeCommand must write the Dockerfile byte-for-byte via
@@ -249,8 +280,8 @@ class TestDevcontainerGenerator:
         body = initialize.split("<<'OCF_DOCKERFILE_EOF'\n", 1)[1]
         body = body.rsplit("OCF_DOCKERFILE_EOF", 1)[0]
         expected = TemplateHandler.load_dockerfile_template().replace(
-            "{{PODMAN_SUPPORT}}\n",
-            DevcontainerGenerator.PODMAN_DOCKERFILE_BLOCK + "\n",
+            "{{DOCKER_SUPPORT}}\n",
+            DevcontainerGenerator.DOCKER_DOCKERFILE_BLOCK + "\n",
         )
         install_block = DevcontainerGenerator._build_install_block(
             get_tool_spec("opencode")
@@ -262,73 +293,6 @@ class TestDevcontainerGenerator:
         assert body == expected
         # The printf escape sequence must survive verbatim.
         assert "printf '%s\\n'" in body
-
-    def test_podman_caps_block_bakes_rootful_engine(self):
-        """Caps block bakes rootful podman for the root agent: conf bake
-        with its assertion (storage driver auto-detected — the vfs pin
-        was a silent no-op, [storage] is not a containers.conf table), a
-        root-only wrapper branch that remounts /proc/sys tolerantly, no
-        runuser/vscode delegation and no graph-root ownership bake."""
-        block = DevcontainerGenerator.PODMAN_CAPS_DOCKERFILE_BLOCK
-        # containers.conf bake (rootful fallbacks) with assertions.
-        assert "mkdir -p /etc/containers && touch /etc/containers/nodocker" in block
-        assert "'[containers]'" in block
-        assert 'cgroup_manager = "cgroupfs"' in block
-        assert 'events_logger = "file"' in block
-        assert 'cgroups = "disabled"' in block
-        assert (
-            "grep -q 'cgroups = \"disabled\"' /etc/containers/containers.conf" in block
-        )
-        # Storage driver stays auto-detected: no vfs pin anywhere.
-        assert "'[storage]'" not in block
-        assert 'driver = "vfs"' not in block
-        # Wrapper: root branch remounts /proc/sys (tolerant) and execs
-        # podman directly; non-root agents get plain rootless podman.
-        assert '[ "$(id -u)" = "0" ] && {' in block
-        assert "mount -o remount,rw /proc/sys 2>/dev/null || true" in block
-        assert 'exec /usr/bin/podman "$@"' in block
-        # No vscode delegation anywhere.
-        assert "runuser" not in block
-        assert "vscode" not in block
-        # No graph-root ownership bake (rootful graph root is /var/lib/
-        # containers and root writes it freely).
-        assert "chown" not in block
-        # PATH assertion lives in the wrapper RUN (after chmod +x).
-        assert "chmod +x /usr/local/bin/docker" in block
-        assert "command -v docker | grep -q '^/usr/local/bin/docker$'" in block
-        assert "ENV BUILDAH_ISOLATION=chroot" in block
-        # Default-path Docker compatibility: same baked
-        # /var/run/docker.sock symlink as the standard block.
-        assert "RUN ln -sf /tmp/ocf-docker.sock /var/run/docker.sock" in block
-        assert "test -L /var/run/docker.sock" in block
-
-    def test_podman_caps_initializer_heredoc_roundtrip(self, tmp_path: Path):
-        """With podman_caps the initializeCommand heredoc must carry the
-        caps Dockerfile block byte-for-byte."""
-        (tmp_path / ".opencode").mkdir()
-        ctx = _make_generation_context(
-            tmp_path, optional_features=["docker"], podman_caps=True
-        )
-        gen = DevcontainerGenerator()
-        gen.generate(ctx)
-        initialize = json.loads(
-            (tmp_path / ".opencode" / "devcontainer.json").read_text()
-        )["initializeCommand"]
-        body = initialize.split("<<'OCF_DOCKERFILE_EOF'\n", 1)[1]
-        body = body.rsplit("OCF_DOCKERFILE_EOF", 1)[0]
-        expected = TemplateHandler.load_dockerfile_template().replace(
-            "{{PODMAN_SUPPORT}}\n",
-            DevcontainerGenerator.PODMAN_CAPS_DOCKERFILE_BLOCK + "\n",
-        )
-        install_block = DevcontainerGenerator._build_install_block(
-            get_tool_spec("opencode")
-        )
-        if install_block:
-            expected = expected.replace("{{AGENT_INSTALL}}", install_block)
-        else:
-            expected = expected.replace("\n{{AGENT_INSTALL}}", "")
-        assert body == expected
-        assert "mount -o remount,rw /proc/sys" in body
 
     def test_initializer_creates_missing_runtime_data_dir(self, tmp_path: Path):
         """The initializer must self-heal on config worktrees recreated
@@ -358,42 +322,12 @@ class TestDevcontainerGenerator:
         body = body.rsplit("OCF_DOCKERFILE_EOF", 1)[0]
         assert dockerfile.read_text() == body
 
-    def test_podman_caps_wrapper_script_valid_shell(self, tmp_path: Path):
-        """The baked wrapper script must be valid POSIX shell and exec
-        podman on both branches. The script is reconstructed here exactly
-        as the block's printf lines emit it."""
-        block = DevcontainerGenerator.PODMAN_CAPS_DOCKERFILE_BLOCK
-        script = (
-            "#!/bin/sh\n"
-            '[ "$(id -u)" = "0" ] && {'
-            " mount -o remount,rw /proc/sys 2>/dev/null || true;"
-            ' exec /usr/bin/podman "$@"; }\n'
-            'exec /usr/bin/podman "$@"\n'
-        )
-        # Every emitted line must come verbatim from the block.
-        for line in script.split("\n"):
-            if line:
-                assert line in block
-        proc = subprocess.run(
-            ["sh", "-n"],
-            input=script,
-            capture_output=True,
-            text=True,
-        )
-        assert proc.returncode == 0, proc.stderr
-
-    @staticmethod
-    def _exec_conf_run(block: str, tmp_path: Path) -> dict:
-        """Execute a block's containers.conf RUN via real sh and parse
-        the produced file with tomllib.
-
-        The first ``RUN printf`` in both podman blocks is the conf bake.
-        Its redirect/grep target is rewritten to a temp path (the RUN
-        only writes and greps the file — no other absolute paths are
-        involved). Structural placement is asserted by the callers: a
-        key in the wrong TOML table lands somewhere else and the caller's
-        lookup misses.
-        """
+    def test_docker_starter_script_valid_shell(self, tmp_path: Path):
+        """The baked starter script must be valid POSIX shell and
+        byte-identical to the declared line tuple: the block's printf
+        stage is executed through real sh exactly as the Dockerfile
+        build would, then compared and syntax-checked."""
+        block = DevcontainerGenerator.DOCKER_DOCKERFILE_BLOCK
         lines = block.split("\n")
         start = next(i for i, ln in enumerate(lines) if ln.startswith("RUN printf"))
         run_lines = []
@@ -402,40 +336,21 @@ class TestDevcontainerGenerator:
             if not ln.endswith("\\"):
                 break
         run_text = "\n".join(run_lines)[len("RUN ") :]
-        conf_path = tmp_path / "containers.conf"
-        run_text = run_text.replace("/etc/containers/containers.conf", str(conf_path))
+        script_path = tmp_path / "ocf-dockerd-start"
+        run_text = run_text.replace(
+            "/usr/local/bin/ocf-dockerd-start", str(script_path)
+        )
         proc = subprocess.run(["sh", "-c", run_text], capture_output=True, text=True)
         assert proc.returncode == 0, proc.stderr
-        with open(conf_path, "rb") as fh:
-            return tomllib.load(fh)
-
-    def test_standard_conf_section_placement(self, tmp_path: Path):
-        """The standard block's conf must disable cgroups under the
-        [containers] table (a [containers]-table key — misplaced under
-        [engine], podman never applies it and runs die on the sandbox's
-        read-only /sys/fs/cgroup), pin the engine fallbacks, and leave
-        the storage driver auto-detected."""
-        conf = self._exec_conf_run(
-            DevcontainerGenerator.PODMAN_DOCKERFILE_BLOCK, tmp_path
+        expected = "\n".join(DevcontainerGenerator._DOCKER_STARTER_SCRIPT) + "\n"
+        assert script_path.read_text() == expected
+        proc = subprocess.run(
+            ["sh", "-n", str(script_path)], capture_output=True, text=True
         )
-        assert conf["containers"]["cgroups"] == "disabled"
-        assert conf["engine"]["cgroup_manager"] == "cgroupfs"
-        assert conf["engine"]["events_logger"] == "file"
-        assert "storage" not in conf
-
-    def test_caps_conf_section_placement(self, tmp_path: Path):
-        """The caps block's conf matches the standard bake: cgroups
-        disabled under [containers], engine fallbacks pinned, storage
-        driver auto-detected (rootful podman mounts real overlay — the
-        vfs pin sat silently ignored because [storage] is not a
-        containers.conf table)."""
-        conf = self._exec_conf_run(
-            DevcontainerGenerator.PODMAN_CAPS_DOCKERFILE_BLOCK, tmp_path
-        )
-        assert conf["containers"]["cgroups"] == "disabled"
-        assert conf["engine"]["cgroup_manager"] == "cgroupfs"
-        assert conf["engine"]["events_logger"] == "file"
-        assert "storage" not in conf
+        assert proc.returncode == 0, proc.stderr
+        # Constraint of the printf render: single quotes would break the
+        # Dockerfile stage quoting.
+        assert "'" not in expected
 
 
 class TestOpenCodeFeature:
@@ -876,7 +791,7 @@ class TestComposeGenerator:
         assert "framework-nuts-and-bolts" in compose_content
 
     def test_docker_feature_adds_security_and_volume(self, tmp_path: Path):
-        """Podman feature adds seccomp=unconfined, /dev/fuse and storage volume."""
+        """Docker feature adds seccomp=unconfined, /dev/fuse and the data volume."""
         repo_root = tmp_path / "myproject"
         repo_root.mkdir()
         opencode_dir = repo_root / ".opencode"
@@ -895,13 +810,13 @@ class TestComposeGenerator:
         assert "seccomp=unconfined" in compose_content
         assert "/dev/fuse" in compose_content
         assert "docker-myproject-opencode" in compose_content
-        assert ".local/share/containers" in compose_content
+        assert ".local/share/docker" in compose_content
         assert managed_entrypoint("opencode", True) in compose_content
         assert DOCKER_HOST_ENV_LINE in compose_content
 
     def test_docker_feature_caps_mode_adds_caps_block(self, tmp_path: Path):
-        """Caps-mode compose renders the SYS_ADMIN/NET_ADMIN caps block
-        and mounts the graph root at /var/lib/containers."""
+        """Caps-mode compose renders the SYS_ADMIN/NET_ADMIN/SYS_PTRACE
+        caps block and mounts the data root at /var/lib/docker."""
         repo_root = tmp_path / "myproject"
         repo_root.mkdir()
         opencode_dir = repo_root / ".opencode"
@@ -910,7 +825,7 @@ class TestComposeGenerator:
         ctx = _make_generation_context(
             repo_root,
             optional_features=["docker"],
-            podman_caps=True,
+            docker_caps=True,
         )
 
         gen = ComposeGenerator()
@@ -920,12 +835,13 @@ class TestComposeGenerator:
         assert "cap_add:" in compose_content
         assert "      - SYS_ADMIN" in compose_content
         assert "      - NET_ADMIN" in compose_content
-        assert "docker-myproject-opencode:/var/lib/containers" in compose_content
-        assert ".local/share/containers" not in compose_content
+        assert "      - SYS_PTRACE" in compose_content
+        assert "docker-myproject-opencode:/var/lib/docker" in compose_content
+        assert ".local/share/docker" not in compose_content
 
     def test_docker_feature_standard_mode_no_caps(self, tmp_path: Path):
-        """Standard-mode compose stays cap-free and keeps the pinned
-        vscode graph root."""
+        """Standard-mode compose stays cap-free and mounts the rootless
+        Docker data root under the vscode home."""
         repo_root = tmp_path / "myproject"
         repo_root.mkdir()
         opencode_dir = repo_root / ".opencode"
@@ -934,7 +850,7 @@ class TestComposeGenerator:
         ctx = _make_generation_context(
             repo_root,
             optional_features=["docker"],
-            podman_caps=False,
+            docker_caps=False,
         )
 
         gen = ComposeGenerator()
@@ -944,10 +860,10 @@ class TestComposeGenerator:
         assert "SYS_ADMIN" not in compose_content
         assert "NET_ADMIN" not in compose_content
         assert (
-            "docker-myproject-opencode:/home/vscode/.local/share/containers"
+            "docker-myproject-opencode:/home/vscode/.local/share/docker"
             in compose_content
         )
-        assert "/var/lib/containers" not in compose_content
+        assert "/var/lib/docker" not in compose_content
 
     def test_no_docker_feature_no_unconfined(self, tmp_path: Path):
         """Without docker feature, no seccomp=unconfined or device passthrough."""

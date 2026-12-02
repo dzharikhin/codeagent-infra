@@ -144,7 +144,7 @@ go through env interpolation of managed compose lines.
 ### Build vs Runtime
 
 1. **DevContainer (build)** — `devcontainer.json` defines the image via
-   features (Python, Node.js, Java, podman, …); build output is a cached
+   features (Python, Node.js, Java, Docker, …); build output is a cached
    Docker image.
 2. **Docker Compose (runtime)** — `docker-compose.yaml`: env injection, bind
    mounts, named volumes, user/command.
@@ -263,27 +263,34 @@ qwen: `DASHSCOPE_API_KEY` or `OPENAI_API_KEY` + `OPENAI_BASE_URL`; dsh:
 owner-only (mode 0600) and `DSH_HOME` sits
 inside the read-write `runtime_data` home so profiles/sessions persist.
 
-### Docker Feature (podman engine, two modes)
+### Docker Feature (Docker engine, two modes)
 
-The `docker` optional feature provides a Docker-compatible CLI inside the
-sandbox; the engine is podman, mode-selected by the outer Docker daemon at
+The `docker` optional feature provides a real Docker daemon (docker.io)
+inside the sandbox, mode-selected by the outer Docker daemon at
 `init`/`reconfigure` (`detect_daemon_rootless` in `sandbox/runtime.py`
 probes `docker info`, honoring `--docker-context`):
 
-| Outer daemon | Mode | Agent (`REMOTE_USER`) | Inner engine | `cap_add` | Graph-root volume target |
+| Outer daemon | Mode | Agent (`REMOTE_USER`) | Inner engine | `cap_add` | Data-root volume target |
 |---|---|---|---|---|---|
-| rootless | caps mode | `root` | rootful podman | `SYS_ADMIN`, `NET_ADMIN` | `/var/lib/containers` |
-| rootful | standard mode | `vscode` | rootless podman | — | `/home/vscode/.local/share/containers` |
+| rootless | caps mode | `root` | `dockerd` as the container root, confined by the outer rootlesskit userns | `SYS_ADMIN`, `NET_ADMIN`, `SYS_PTRACE` | `/var/lib/docker` |
+| rootful | standard mode | `vscode` | Rootless Docker (`dockerd-rootless.sh`: rootlesskit + pasta/slirp4netns) | — | `/home/vscode/.local/share/docker` |
+
+Both modes are "rootless from the host's perspective": in caps mode the
+agent already sits in the outer rootlesskit user namespace with a full
+multi-uid map (`uid_map: 0→developer, 1..65536→subuid range`), so dockerd
+running as that root is confined by the same namespace — never host root —
+without another rootlesskit layer (a nested rootlesskit needs setuid
+`newuidmap` for multi-line uid_map, which is EPERM at userns depth 1;
+probed). In standard mode the daemon builds its own userns via
+`dockerd-rootless.sh`, the upstream-documented pattern for unprivileged
+in-container Docker. No mode uses `privileged: true` (3 caps vs ~41, no
+host device tree; the caps stay scoped by the rootlesskit userns — never
+host root).
 
 Invariant: the container agent uid must map to the host developer uid. On
 rootless outer daemons only container root maps to the developer, so the
-agent runs as root and the inner engine follows into rootful mode (rootless
-podman is structurally broken at userns depth 1 under rootlesskit nesting:
-multi-line uid_map needs setuid `newuidmap`, EPERM there). On rootful outer
-daemons container `vscode` (uid 1000) maps to the developer and rootless
-podman needs no caps. Caps mode is strictly narrower than `privileged:
-true` (2 caps vs ~41, no host device tree); both caps stay scoped by the
-rootlesskit userns — never host root.
+agent runs as root; on rootful outer daemons container `vscode` (uid 1000)
+maps to the developer.
 
 Contracts:
 
@@ -299,92 +306,141 @@ Contracts:
 - Standard-mode compose adds
   `security_opt: [apparmor=unconfined, seccomp=unconfined]` and
   `devices: [/dev/fuse:/dev/fuse]`; caps-mode compose adds
-  `cap_add: [SYS_ADMIN, NET_ADMIN]`. The reconciler strips both modes'
-  managed lines always, so mode flips reconcile cleanly in either
-  direction.
-- The Dockerfile bakes `/etc/containers/containers.conf` with
-  `[containers] cgroups = "disabled"` plus `[engine] cgroup_manager =
-  "cgroupfs"`, `events_logger = "file"`: the sandbox mounts /sys/fs/cgroup
-  read-only, so cgroup creation must be disabled outright — and `cgroups`
-  is a `[containers]`-table key, silently ignored under `[engine]`. The
-  storage driver stays auto-detected (driver config lives in storage.conf,
-  not containers.conf).
-- A `/usr/local/bin/docker` wrapper shadows podman-docker's `/usr/bin/docker`
-  (podman's rootful/rootless path is decided by euid) plus the
-  `/etc/containers/nodocker` sentinel. Standard mode drops a root agent to
-  the pre-existing `vscode` account via `runuser`, unsetting the four XDG
-  vars (they pin `/home/${REMOTE_USER}/...`, which would redirect the
-  rootless graph root off the pinned volume); the graph-root dir is baked
-  vscode-owned for volume copy-up. Caps mode execs podman directly after a
-  tolerant `mount -o remount,rw /proc/sys` (read-only /proc/sys breaks
-  bridge networking); non-root agents get plain rootless podman.
-- `BUILDAH_ISOLATION=chroot` is a container ENV: `docker build` (buildah)
-  must not spawn a nested OCI runtime, which fails under the sandbox
-  seccomp profile.
-- Packages merged into the base apt-packages feature: `podman`,
-  `podman-docker`, `podman-compose`, `fuse-overlayfs`, `fuse3`, `uidmap`,
-  `slirp4netns`, `passt`, `nftables` — distro-paired apt set from the base
-  image's Ubuntu release (26.04 "resolute" ships podman 5.x; validated on
-  24.04's podman 4.9 — containers.conf keys are stable across 4→5;
-  hello-world smoke test is the acceptance check after a distro jump;
-  `nftables` ships the `nft` binary netavark's default firewall backend
-  executes — not a hard podman dependency, and without it every
-  default-network run fails). Subuid/subgid
-  ranges are not written: stock Ubuntu `login.defs` makes `useradd`
-  auto-allocate `100000:65536`. `reconfigure` refreshes the managed
-  package list whenever the docker feature stays active, so package-level
-  fixes propagate without a re-init.
-- `docker compose` routes through `podman-compose` (compose v2 would need
-  `podman system service`, unavailable without systemd). After a daemon
-  mode flip, remove the stale graph volume once
-  (`docker volume rm docker-<repo>-<tool>`) on `database graph driver
-  mismatch`.
-- Legacy `docker-in-docker:2` harnesses: `detect()` reports them as the
-  `docker` feature; `reconfigure` strips the key, merges the podman
-  packages, re-targets the managed volume and re-renders the initializer.
-  `reconfigure` always re-renders the `initializeCommand` from current
-  framework code, so image-level fixes propagate without a re-init.
-- Docker API socket (default-path compatibility): the managed compose
-  entrypoint (shared `managed_entrypoint` in `generators/templates.py`,
-  used by both the fresh render and the reconciler, so it propagates via
-  `reconfigure` alone) starts `docker system service --time 0` bound at
-  `/tmp/ocf-docker.sock` (log: `/tmp/ocf-docker.log`) before exec-ing
-  the agent, for the container's lifetime. The image bakes
-  `/var/run/docker.sock -> /tmp/ocf-docker.sock` (both mode blocks), so
+  `cap_add: [SYS_ADMIN, NET_ADMIN, SYS_PTRACE]`. The reconciler strips
+  both modes'
+  managed lines — and the retired podman-era mount targets — always, so
+  mode flips and engine migrations reconcile cleanly from any state.
+- The Dockerfile block is ONE block for both modes: the baked
+  `/usr/local/bin/ocf-dockerd-start` script branches on the agent uid at
+  runtime, so the image is mode-independent and a daemon-mode flip never
+  needs an image rebuild — compose and `REMOTE_USER` carry the whole mode
+  delta (`_image_rebuild_reason` sees an unchanged devcontainer.json).
+  The block bakes both data roots (the vscode one ownership-correct for
+  fresh-volume copy-up), the
+  `/var/run/docker.sock → /tmp/ocf-docker.sock` symlink and the starter
+  script (`sh -n` is a build-time assertion). The script is a plain
+  line tuple (`_DOCKER_STARTER_SCRIPT`) rendered by
+  `_printf_script_stage` — hand-rolled printf-quoted literals proved
+  brittle across ~60 wrapped lines.
+- The starter script (both modes): clears a stale socket (hard stops
+  can't unlink it), starts the daemon in the background with
+  `--exec-opt native.cgroupdriver=cgroupfs` (no systemd in the sandbox;
+  the storage driver stays auto-detected — overlay2 on the volume-backed
+  data root), then runs a bounded (30 s) fail-soft readiness wait — the
+  agent starts even when the daemon cannot; errors land in
+  `/tmp/ocf-docker.log`.
+- Caps mode cgroups (the one thing podman could not do — it had to run
+  with `cgroups = "disabled"`): the sandbox's `/sys/fs/cgroup` mount is
+  read-only and cannot be remounted rw (EACCES), but a tmpfs shadow
+  followed by a fresh cgroup2 mount is permitted and writable. runc then
+  enables controllers in the cgroup-namespace root's `subtree_control`,
+  which the kernel's no-internal-process rule blocks while any process
+  lives there (memory is a domain controller) — and once runc hit that
+  wall it left `/docker` in threaded mode and every resource-flagged
+  `docker run` failed. The script therefore relocates the sandbox's own
+  processes into a child cgroup FIRST, then enables
+  `+cpu +memory +pids` at the root: inner containers get real limits
+  (verified: `--memory`/`--pids-limit`/`--cpus` land in
+  `/sys/fs/cgroup/docker/<id>`). Order is critical — after a runc write
+  poisons the state, the process moves themselves fail (EOPNOTSUPP). Every
+  step is tolerant: without them plain runs still work, limits are just
+  ignored. The script also remounts `/proc/sys` rw (rootful bridge
+  networking writes `ip_forward` et al).
+- Caps mode cgroups came with a third cap: `SYS_PTRACE`. libnetwork pins
+  the network namespace of NON-ROOT-USER containers (uid-26 Postgres
+  images, official redis/mysql/mongo, …) by bind-mounting
+  `/proc/<helper-pid>/ns/net` into `<exec-root>/netns/`, and access to
+  `/proc/<pid>/ns/*` is governed by a ptrace access check (proc(5)):
+  allowed on uid match or with `CAP_SYS_PTRACE`. Without the cap every
+  `--user <uid>` container fails with `bind-mount /proc/<pid>/ns/net ->
+  …: permission denied` while root-user containers work (probed in a
+  caps-mode sandbox; found on a real project's Postgres-via-testcontainers
+  run). A native rootless dockerd never hits this — rootlesskit's fresh
+  userns grants it the full cap set — so the gap was caps-mode-only, and
+  the spike missed it because every image it ran was root-user. The cap
+  stays scoped by the rootlesskit userns and the sandbox's own PID
+  namespace (the outer daemon is not in `/proc`).
+- Privileged inner containers cannot mount a fresh sysfs from inside a
+  user namespace (kernel rule; probed with both runc and crun). This hits
+  testcontainers-java, whose Ryuk reaper is privileged by default — an
+  upstream SELinux workaround (Java default since mid-2023; Go and .NET
+  share the variable, Python's Ryuk is unprivileged by default and Node
+  uses a different variable name). The docker feature therefore pins
+  `TESTCONTAINERS_RYUK_CONTAINER_PRIVILEGED=false` as a managed compose
+  `environment:` entry (`TESTCONTAINERS_RYUK_ENV_LINE`, interpolated
+  `${...:-false}`, riding directly after `DOCKER_HOST_ENV_LINE`).
+  Environment variables are testcontainers' top-priority configuration
+  source (env > `~/.testcontainers.properties` > classpath), so the pin
+  wins regardless of any pre-existing user dotfile — no file mutation;
+  the interpolated form keeps the `-e`/`.env` override convention.
+- testcontainers client compatibility (all probed against the inner
+  daemon): testcontainers-python works as-is (docker-py negotiates the
+  API version). testcontainers-java **must be ≥ 2.0.x**: Docker 29
+  dropped API versions < 1.44, and 1.x's docker-java speaks 1.32, which
+  the daemon rejects at the very first `docker version` probe
+  ("client version 1.32 is too old"). Also, testcontainers-java prefers
+  `/var/run/docker.sock` over `DOCKER_HOST` when the socket path exists —
+  the baked symlink makes that land on the sandbox engine
+  deterministically, so the quirk is harmless here (probed: silently
+  diverted a spike run to an unrelated podman socket before the symlink
+  pointed at the engine).
+- Docker API socket (default-path compatibility): the daemon binds
+  `-H unix:///tmp/ocf-docker.sock` (log: `/tmp/ocf-docker.log`), and the
+  image bakes `/var/run/docker.sock → /tmp/ocf-docker.sock`, so
   default-path Docker clients (docker-py, testcontainers) work with zero
-  configuration. The docker feature additionally pins
-  `DOCKER_HOST=unix:///var/run/docker.sock` as a managed compose
-  `environment:` entry (`DOCKER_HOST_ENV_LINE`, interpolated
-  `${DOCKER_HOST:-pinned}`; the reconciler strips/re-injects it with the
-  feature, custom `.env`/`-e` values beat the pinned default): an
-  explicit `DOCKER_HOST` makes docker-py/testcontainers take the socket
-  deterministically and short-circuits testcontainers' host-network
-  probing, which dereferences a `HostConfig` field podman's compat
-  `/containers/json` response never includes (embedded-struct marshal
-  bug, silently dropped upstream; `NetworkSettings` is fine). Podman's
-  own CLI ignores `DOCKER_HOST`, so wrapper/`compose` behavior is
-  unchanged. Either socket path works if a user overrides
-  `DOCKER_HOST`. The value is sandbox-interior only: `build_docker_env`
+  configuration. The socket lives in `/tmp` because the standard-mode
+  agent (`vscode`) cannot bind under root-owned `/run`. The docker
+  feature additionally pins `DOCKER_HOST=unix:///var/run/docker.sock`
+  as a managed compose `environment:` entry (`DOCKER_HOST_ENV_LINE`,
+  interpolated `${DOCKER_HOST:-pinned}`; the reconciler strips/re-injects
+  it with the feature, custom `.env`/`-e` values beat the pinned
+  default). The value is sandbox-interior only: `build_docker_env`
   (`sandbox/runtime.py`) removes `DOCKER_HOST` from every host-side
   docker/devcontainer subprocess env so the pinned line can never leak
   into the build phase (docker CLI precedence: `DOCKER_HOST` overrides
-  `DOCKER_CONTEXT`), making `--docker-context` the authoritative daemon
-  selector; legacy `.env`-managed lines are migrated away by
-  `reconfigure`. The
-  socket lives in `/tmp` because the standard-mode agent (`vscode`)
-  cannot bind under root-owned `/run`. The entrypoint `rm -f`s a stale
-  socket (hard stops can't unlink it) and fails soft: the agent starts
-  even if the service can't. `exec "${@:-<binary>}"` forwards the
-  compose command (launch passes `<binary> [acp|serve args]`) and
-  every runtime `$` is `$$`-escaped against compose interpolation.
-  Testcontainers' connection mode then auto-resolves to `docker_host`
-  (unix-scheme endpoint inside a container yields the non-localhost
-  gateway as the docker host); `TESTCONTAINERS_CONNECTION_MODE` can
-  still be set per-invocation for other semantics. The service is not
-  supervised: a mid-life crash stays down until the container restarts.
+  `DOCKER_CONTEXT`; the host also has its own `/var/run/docker.sock`, so
+  a leak would silently hit the wrong daemon), making
+  `--docker-context` the authoritative daemon selector; legacy
+  `.env`-managed lines are migrated away by `reconfigure`. The daemon is
+  not supervised: a mid-life crash stays down until the container
+  restarts.
+- `docker compose` is the real compose v2 CLI plugin
+  (`docker-compose-v2` package); `docker build` uses buildx
+  (`docker-buildx` package) — both validated in-sandbox (build via the
+  classic `/build` API too, which is what docker-java's
+  `ImageFromDockerfile` uses).
+- Packages merged into the base apt-packages feature: `docker.io`,
+  `docker-compose-v2`, `docker-buildx`, `rootlesskit`, `slirp4netns`,
+  `passt`, `uidmap`, `fuse-overlayfs`, `fuse3`, `iptables` — a
+  distro-paired apt set (resolute ships docker.io 29.1.3 / containerd
+  2.2.2 / runc 1.4.0; no third-party repo or GPG key in the image build),
+  with the rootless extras for standard mode. `reconfigure` refreshes
+  the managed package list whenever the docker feature stays active, so
+  package-level fixes propagate without a re-init.
+- Networking: user-defined networks and the default address pool are
+  auto-managed — moby's allocator skips subnets already routed in the
+  sandbox netns (probed: sandbox eth0 on 172.18/16, networks took
+  172.17/16, 172.19/16, 172.20/16 — no `--default-address-pool` needed);
+  embedded DNS resolves container names and aliases (probed);
+  published ports work via iptables DNAT inside the userns (probed:
+  HTTP 200 from the agent through a `-p` published nginx).
+- Legacy migrations via `reconfigure`: `docker-in-docker:2` harnesses
+  (detect() reports them as the `docker` feature) get the key stripped
+  and the Docker packages merged; podman-era harnesses get the podman
+  packages filtered out and the Docker packages merged (the shared names
+  fuse-overlayfs/fuse3/uidmap/slirp4netns/passt survive the
+  filter-and-re-add); the stale `docker-<repo>-<tool>` volume holding
+  the podman graph root is removed best-effort after the stale container
+  (`_remove_stale_engine_volume`; failure degrades to a YELLOW warning
+  with the manual command). `reconfigure` always re-renders the
+  `initializeCommand` from current framework code, so image-level fixes
+  propagate without a re-init.
 - Standard mode assumes host uid 1000 (container `vscode`); on other uids
   prefer a rootless outer daemon, where container root maps to any host
-  uid.
+  uid. Standard mode is code-reviewed against the upstream Rootless
+  Docker-in-container recipe but validated only on caps-mode hardware;
+  run `ocframework reconfigure` + a smoke test after switching to a
+  rootful daemon.
 
 ### JVM Build Tools
 

@@ -418,12 +418,14 @@ def build_docker_env(
     the authoritative daemon endpoint selector: docker CLI precedence
     makes DOCKER_HOST override DOCKER_CONTEXT, and the sandbox-interior
     pinned value (the managed compose ``DOCKER_HOST`` entry pointing at
-    the podman compat socket) must never steer host-side
-    devcontainer-build/inspect/compose clients onto the host socket.
-    The variable still reaches the container via compose interpolation
-    and the launch ``--env`` pass-through, which this env never feeds.
-    Users targeting a non-default daemon must select it via a docker
-    context (``--docker-context`` / ``docker context use``).
+    the sandbox daemon socket) must never steer host-side
+    devcontainer-build/inspect/compose clients — the host happens to
+    have its own /var/run/docker.sock, so an unstripped value would
+    silently hit the wrong daemon. The variable still reaches the
+    container via compose interpolation and the launch ``--env``
+    pass-through, which this env never feeds. Users targeting a
+    non-default daemon must select it via a docker context
+    (``--docker-context`` / ``docker context use``).
 
     ``SSH_AUTH_SOCK`` is removed as well: the host agent socket reaches
     the container only through the launch-time bind mount plus the

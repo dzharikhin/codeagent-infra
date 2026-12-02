@@ -13,18 +13,19 @@ from opencode_framework.config import host_ssh_dir_path
 from opencode_framework.generators.base import FileGenerator, GenerationContext
 from opencode_framework.generators.templates import (
     BASE_SECURITY_LINES,
+    DOCKER_CAPS_DATA_ROOT_TARGET,
+    DOCKER_CAPS_SECURITY_LINES,
+    DOCKER_DATA_ROOT_TARGET,
     DOCKER_HOST_ENV_LINE,
+    DOCKER_SECURITY_LINES,
     GITCONFIG_MOUNT_LINE,
     M2_SETTINGS_MOUNT_LINE,
     NPMRC_MOUNT_LINE,
-    PODMAN_CAPS_GRAPH_ROOT_TARGET,
-    PODMAN_CAPS_SECURITY_LINES,
-    PODMAN_GRAPH_ROOT_TARGET,
-    PODMAN_SECURITY_LINES,
     SSH_AGENT_MOUNT_LINE,
     SSH_AGENT_SOCK_ENV_LINE,
     SSH_FILE_MOUNT_PREFIX,
     SSH_MOUNT_LINE,
+    TESTCONTAINERS_RYUK_ENV_LINE,
     TemplateHandler,
     managed_entrypoint,
     ssh_file_mount_line,
@@ -51,7 +52,7 @@ class ComposeGenerator(FileGenerator):
             port_mappings=ctx.port_mappings,
             java_build_tools=ctx.java_build_tools,
             agent_tool=ctx.agent_tool,
-            podman_caps=ctx.podman_caps,
+            docker_caps=ctx.docker_caps,
             ssh_files=ctx.ssh_files,
         )
         compose_path.write_text(compose_content)
@@ -119,7 +120,7 @@ class ComposeGenerator(FileGenerator):
         port_mappings: Optional[List[str]] = None,
         java_build_tools: Optional[List[str]] = None,
         agent_tool: str = DEFAULT_TOOL,
-        podman_caps: bool = False,
+        docker_caps: bool = False,
         ssh_files: Optional[List[str]] = None,
     ) -> str:
         """Surgically update feature-dependent parts of a compose file.
@@ -131,12 +132,12 @@ class ComposeGenerator(FileGenerator):
         legacy whole-directory ~/.ssh mount, the managed ssh-agent socket
         directory mount with its SSH_AUTH_SOCK entry, the tool's legacy
         agent environment lines, plus the legacy DinD privileged line
-        and ``/var/lib/docker`` volume) and re-injects only those for the
-        requested feature set. Missing current agent environment entries
-        (``spec.compose_env_fragment``) are restored; existing ones are
-        never rewritten. All other lines (environment, custom mounts,
-        user-added security list entries, user-added volumes) are
-        preserved.
+        and the engine-era docker volume mount targets) and re-injects
+        only those for the requested feature set. Missing current agent
+        environment entries (``spec.compose_env_fragment``) are restored;
+        existing ones are never rewritten. All other lines (environment,
+        custom mounts, user-added security list entries, user-added
+        volumes) are preserved.
 
         The ssh-agent footprint is not feature-gated and is always
         re-injected (fixed host path via ``OCF_SSH_AGENT_DIR``), so
@@ -148,13 +149,15 @@ class ComposeGenerator(FileGenerator):
         ssh-feature per-file mounts (including the legacy whole-directory
         line, which is always dropped when the list is reconciled).
 
-        ``podman_caps`` selects the docker feature's mode: caps mode
-        (rootless outer daemon) mounts the graph root at
-        ``/var/lib/containers`` and injects the caps security block
-        (``SYS_ADMIN``/``NET_ADMIN``); standard mode mounts the pinned
-        vscode graph root and injects the cap-free podman security block.
-        Both modes' managed lines are always stripped, so a mode flip
-        reconciles cleanly in either direction.
+        ``docker_caps`` selects the docker feature's mode: caps mode
+        (rootless outer daemon) mounts the data root at ``/var/lib/docker``
+        and injects the caps security block (``SYS_ADMIN``/``NET_ADMIN``/
+        ``SYS_PTRACE``);
+        standard mode mounts the rootless data root under /home/vscode and
+        injects the cap-free docker security block. Both modes' managed
+        lines — and the retired podman-era mount targets — are always
+        stripped, so a mode flip or an engine migration reconciles
+        cleanly from any state.
 
         Idempotent: applying the same feature set twice yields identical output.
 
@@ -166,7 +169,7 @@ class ComposeGenerator(FileGenerator):
             java_build_tools: Enabled Java build tools (e.g., ["maven"], ["gradle"]).
                 Empty/None mounts no build-tool volumes.
             agent_tool: Agent tool name ("opencode" | "qwen" | "dsh")
-            podman_caps: Caps-mode selector for the docker feature
+            docker_caps: Caps-mode selector for the docker feature
             ssh_files: Desired ssh-feature file allowlist (paths relative
                 to the host ~/.ssh), or None to leave the mounts as-is
 
@@ -192,32 +195,39 @@ class ComposeGenerator(FileGenerator):
             f"      - {managed_volume_name('gradle', repo_name, spec.name)}:"
             f"/home/${{REMOTE_USER}}/.gradle"
         )
-        # Pre-wrapper files mounted the graph root under the remote
-        # user's home; kept here so feature rebuilds strip the legacy
-        # line too. The wrapper runs podman as the vscode service
-        # account regardless of REMOTE_USER (see
-        # PODMAN_DOCKERFILE_BLOCK), so the target is now pinned.
-        legacy_docker_mount = (
+        # Retired podman-era mount targets, kept here so feature
+        # rebuilds strip the lines from older harnesses: the
+        # standard-mode podman graph root (pinned to the vscode home,
+        # pre-wrapper harnesses used REMOTE_USER) and the caps-mode
+        # podman root.
+        legacy_podman_mount = (
+            f"      - {managed_volume_name('docker', repo_name, spec.name)}:"
+            f"/home/vscode/.local/share/containers"
+        )
+        legacy_podman_user_mount = (
             f"      - {managed_volume_name('docker', repo_name, spec.name)}:"
             f"/home/${{REMOTE_USER}}/.local/share/containers"
         )
+        legacy_podman_caps_mount = (
+            f"      - {managed_volume_name('docker', repo_name, spec.name)}:"
+            f"/var/lib/containers"
+        )
         docker_mount = (
             f"      - {managed_volume_name('docker', repo_name, spec.name)}:"
-            f"{PODMAN_GRAPH_ROOT_TARGET}"
+            f"{DOCKER_DATA_ROOT_TARGET}"
         )
-        # Caps-mode graph root (rootless outer daemon): podman runs
-        # rootful, default graph root /var/lib/containers (see
-        # PODMAN_CAPS_DOCKERFILE_BLOCK).
+        # Caps-mode data root (rootless outer daemon): dockerd runs as
+        # the root agent, classic Docker data root (see
+        # DOCKER_CAPS_DATA_ROOT_TARGET / DOCKER_DOCKERFILE_BLOCK).
         caps_docker_mount = (
             f"      - {managed_volume_name('docker', repo_name, spec.name)}:"
-            f"{PODMAN_CAPS_GRAPH_ROOT_TARGET}"
+            f"{DOCKER_CAPS_DATA_ROOT_TARGET}"
         )
-        # Legacy Docker-in-Docker mount (pre-podman harnesses): same
-        # managed volume name, old dockerd graph root target.
-        legacy_dind_mount = (
-            f"      - {managed_volume_name('docker', repo_name, spec.name)}:"
-            f"/var/lib/docker"
-        )
+        # Pre-podman Docker-in-Docker mount (the very first harness
+        # generation): same managed volume name and — deliberately —
+        # the same target as today's caps mode, so the line doubles as
+        # the legacy strip marker and the current caps injection.
+        legacy_dind_mount = caps_docker_mount
         m2_settings_mount = M2_SETTINGS_MOUNT_LINE
         npmrc_mount = NPMRC_MOUNT_LINE
         gitconfig_mount = GITCONFIG_MOUNT_LINE
@@ -227,15 +237,17 @@ class ComposeGenerator(FileGenerator):
             + managed_volume_keys("gradle", repo_name, spec.name)
             + managed_volume_keys("docker", repo_name, spec.name)
         )
-        # Security-block lines are managed: the base, podman and caps
+        # Security-block lines are managed: the base, docker and caps
         # variants are all stripped, then the desired variant is
-        # re-injected. ``privileged: true`` is legacy (pre-podman DinD)
-        # and only ever stripped. Block keys (security_opt/cap_add/
-        # devices) are kept when they carry non-managed children (user
-        # additions).
+        # re-injected. The retired podman-era variant is content-identical
+        # to the docker one (apparmor/seccomp unconfined, /dev/fuse), so
+        # no extra strip entries are needed for it. ``privileged: true``
+        # is legacy (pre-podman DinD) and only ever stripped. Block keys
+        # (security_opt/cap_add/devices) are kept when they carry
+        # non-managed children (user additions).
         security_lines = list(
             dict.fromkeys(
-                PODMAN_CAPS_SECURITY_LINES + PODMAN_SECURITY_LINES + BASE_SECURITY_LINES
+                DOCKER_CAPS_SECURITY_LINES + DOCKER_SECURITY_LINES + BASE_SECURITY_LINES
             )
         )
         block_keys = ("    security_opt:", "    cap_add:", "    devices:")
@@ -247,7 +259,9 @@ class ComposeGenerator(FileGenerator):
             gradle_mount,
             docker_mount,
             caps_docker_mount,
-            legacy_docker_mount,
+            legacy_podman_mount,
+            legacy_podman_user_mount,
+            legacy_podman_caps_mount,
             legacy_dind_mount,
             npmrc_mount,
             gitconfig_mount,
@@ -259,6 +273,7 @@ class ComposeGenerator(FileGenerator):
             *security_lines,
             *spec.legacy_env_lines,
             DOCKER_HOST_ENV_LINE,
+            TESTCONTAINERS_RYUK_ENV_LINE,
             SSH_AGENT_MOUNT_LINE,
             SSH_AGENT_SOCK_ENV_LINE,
             "    privileged: true",
@@ -323,7 +338,7 @@ class ComposeGenerator(FileGenerator):
         # Pass 3: re-inject footprints for the desired feature set.
         if has_docker:
             security_block = list(
-                PODMAN_CAPS_SECURITY_LINES if podman_caps else PODMAN_SECURITY_LINES
+                DOCKER_CAPS_SECURITY_LINES if docker_caps else DOCKER_SECURITY_LINES
             )
         else:
             security_block = list(BASE_SECURITY_LINES)
@@ -334,14 +349,19 @@ class ComposeGenerator(FileGenerator):
         # Managed sandbox-interior endpoints (environment block):
         # anchored after the XDG entries so the reconciled file matches
         # the fresh render byte for byte. The ssh-agent entry is always
-        # on (not feature-gated); the Docker API entry is
-        # docker-feature-gated. Insert the agent line first so the
-        # Docker entry lands between XDG and the agent entry, matching
-        # the fresh render order.
+        # on (not feature-gated); the Docker API entry and the Ryuk
+        # reaper entry are docker-feature-gated. Insert the agent line
+        # first so the Docker pair lands between XDG and the agent
+        # entry, matching the fresh render order.
         lines = ComposeGenerator._insert_after_line(
             lines, "      - XDG_CACHE_HOME", SSH_AGENT_SOCK_ENV_LINE
         )
         if has_docker:
+            # Reverse order on the same anchor: both lines land directly
+            # after XDG_CACHE_HOME, DOCKER_HOST first, Ryuk second.
+            lines = ComposeGenerator._insert_after_line(
+                lines, "      - XDG_CACHE_HOME", TESTCONTAINERS_RYUK_ENV_LINE
+            )
             lines = ComposeGenerator._insert_after_line(
                 lines, "      - XDG_CACHE_HOME", DOCKER_HOST_ENV_LINE
             )
@@ -381,7 +401,7 @@ class ComposeGenerator(FileGenerator):
             if has_gradle:
                 mounts.append(gradle_mount)
         if has_docker:
-            mounts.append(caps_docker_mount if podman_caps else docker_mount)
+            mounts.append(caps_docker_mount if docker_caps else docker_mount)
         # Directory target: no /dev/null fallback, so the lines are only
         # injected when the feature is on, the host ~/.ssh exists and
         # the allowlist is non-empty (mirrors the fresh-render gate in

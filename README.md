@@ -156,7 +156,7 @@ ocframework reconfigure
 
 When run interactively (stdin is a TTY), `reconfigure` offers to **add or remove devcontainer features** before rebuilding. The current feature set and editor preference are shown, pre-filled as the defaults, so you can toggle docker/python/nodejs/java/ssh and the editor (vi/nano) on or off. Only the feature-dependent parts of `.opencode/devcontainer.json` and `.opencode/docker-compose.yaml` are updated; any manual customizations elsewhere are preserved.
 
-On every run — interactive or not — `reconfigure` also re-renders the Dockerfile-generating `initializeCommand` in `devcontainer.json` from the current framework code (migrating legacy feature keys such as `docker-in-docker:2` to the podman engine along the way), so image-level fixes propagate to the rebuilt image without a re-init.
+On every run — interactive or not — `reconfigure` also re-renders the Dockerfile-generating `initializeCommand` in `devcontainer.json` from the current framework code (migrating legacy feature keys such as `docker-in-docker:2`, and the retired podman engine package set, to the Docker engine along the way), so image-level fixes propagate to the rebuilt image without a re-init.
 
 After the prompts it rebuilds the image only when necessary — when `devcontainer.json` changed during the reconcile or the cached image is gone. Runtime-only changes (port mappings, `.env`, compose) keep the existing image. It updates the cached image ID on rebuild and removes the tool's existing container (it never starts containers) — the next `ocframework launch` picks up the new configuration. Upstream drift (a newer base image or agent `latest` release) is not detected: `launch --force` forces a fresh build.
 
@@ -164,32 +164,39 @@ In a non-interactive context (e.g. CI, piped stdin) the prompts are skipped and 
 
 `launch` self-heals: when the cached image is missing (e.g. pruned by a Docker cleanup), it rebuilds automatically on the next launch. `launch --force` removes any existing container and the cached image ID for a fully fresh session.
 
-### Docker Support (podman engine, two modes)
+### Docker Support (Docker engine, two modes)
 
-If you selected the `docker` optional feature during `ocframework init`, the container includes a Docker-compatible CLI backed by **podman** — never `privileged: true`. Everything works through the familiar `docker` CLI: a wrapper transparently forwards `docker run/build/compose` to the podman engine. No daemon startup is needed — there is no dockerd; podman runs daemonless.
+If you selected the `docker` optional feature during `ocframework init`, the container runs a **real Docker daemon** (docker.io from the distro repos) — never `privileged: true`. The daemon starts automatically with the sandbox (before the agent, fail-soft) and everything works through the plain `docker` CLI: `docker run/build/compose`, docker-py, testcontainers.
 
 The framework picks the mode automatically from your Docker daemon at `init`/`reconfigure` time and prints it, e.g.:
 
 ```
-Docker daemon: rootless → caps mode (SYS_ADMIN, NET_ADMIN), REMOTE_USER=root
-Docker daemon: rootful → standard mode (no caps), REMOTE_USER=vscode
+Docker daemon: rootless → caps mode (SYS_ADMIN, NET_ADMIN, SYS_PTRACE; docker engine inside the userns), REMOTE_USER=root
+Docker daemon: rootful → standard mode (no caps, rootless docker as vscode), REMOTE_USER=vscode
 ```
 
-- **Rootless daemon → caps mode.** The agent runs as `root` inside the sandbox (which is how container root maps to your host user — files you create are owned by you). The inner podman engine runs rootful with exactly two extra capabilities, `SYS_ADMIN` and `NET_ADMIN` — far narrower than `privileged` (no host devices, no module loading), and both remain confined by the outer rootless user namespace, so they never reach host root.
-- **Rootful daemon → standard mode.** The agent runs as the unprivileged `vscode` account and podman runs rootless — no capabilities at all. (Assumes your host user id is 1000, which maps to `vscode`; on hosts with a different uid prefer a rootless daemon, where container root maps to any host uid.)
+- **Rootless daemon → caps mode.** The agent runs as `root` inside the sandbox (which is how container root maps to your host user — files you create are owned by you). The sandbox itself already sits in your rootless daemon's user namespace with a full uid map, so the inner `dockerd` running as that root is confined by the same namespace — never host root — with exactly three extra capabilities: `SYS_ADMIN` (mounts and the cgroup setup), `NET_ADMIN` (bridge networking and published ports) and `SYS_PTRACE` (lets the daemon pin the network namespaces of **non-root-user** containers — database images like postgres/redis/mysql run as a non-root uid) — far narrower than `privileged` (no host devices, no module loading).
+- **Rootful daemon → standard mode.** The agent runs as the unprivileged `vscode` account and the engine is **Rootless Docker** (`dockerd-rootless.sh`: rootlesskit + pasta/slirp4netns) — no capabilities at all. (Assumes your host user id is 1000, which maps to `vscode`; on hosts with a different uid prefer a rootless daemon, where container root maps to any host uid.)
 
-If `launch` detects a mismatch — e.g. you switched your Docker daemon between rootless and rootful after generating the harness — it fails with a clear error and two remedies: point launch at a matching daemon (`docker context use <context>` or `ocframework launch --docker-context <context>`) or regenerate the harness with `ocframework reconfigure`. After switching daemons, podman may report `database graph driver mismatch` once — remove the stale storage volume (`docker volume rm docker-<repo>-<tool>`) and relaunch.
+Both modes are "rootless from the host's perspective": the daemon never has host root. A daemon-mode flip needs no image rebuild — `ocframework reconfigure` rewrites compose and `REMOTE_USER`, and the image is mode-independent.
 
-Inner containers run with cgroups disabled (the framework bakes this into the image): the sandbox's cgroup filesystem is read-only, so cgroup-based resource limits aren't available for containers started inside — plain `docker run` works without any flags.
+If `launch` detects a mismatch — e.g. you switched your Docker daemon between rootless and rootful after generating the harness — it fails with a clear error and two remedies: point launch at a matching daemon (`docker context use <context>` or `ocframework launch --docker-context <context>`) or regenerate the harness with `ocframework reconfigure`. Migrating an older podman-era harness with `reconfigure` swaps the engine packages and best-effort removes the stale podman storage volume.
+
+Inner containers get **real cgroup resource limits** in caps mode (`--memory`, `--cpus`, `--pids-limit` all work): the framework relocates the sandbox's own processes off the cgroup root and enables the controllers before the daemon starts. One kernel limitation remains: privileged *inner* containers cannot start (a fresh sysfs mount is impossible inside a user namespace). testcontainers-java's Ryuk reaper defaults to privileged (an upstream SELinux workaround), so the sandbox pins `TESTCONTAINERS_RYUK_CONTAINER_PRIVILEGED=false` in the compose environment automatically — no configuration needed on your side.
+
+testcontainers notes (validated against the sandbox daemon):
+
+- **testcontainers-python** works out of the box (4.x tested).
+- **testcontainers-java** needs **2.0.x or newer**: Docker 29 dropped API versions below 1.44, and the docker-java client bundled with testcontainers 1.x speaks 1.32, which the daemon rejects on first contact. The socket is reachable at the canonical `/var/run/docker.sock` path, so no `DOCKER_HOST` fiddling is needed.
 
 Verify it works:
 
 ```sh
-docker info | grep -E "rootless|Storage Driver"
-# in standard mode rootless is expected; storage is overlay (or fuse-overlay in nested sandboxes)
+docker info --format '{{.ServerVersion}} {{.CgroupDriver}} {{.Driver}}'
+# 29.1.3 cgroupfs overlay2 — run from inside the sandbox
 ```
 
-A named volume `docker-<repo>-<tool>` is mounted at the podman storage root (`/home/vscode/.local/share/containers` in standard mode, `/var/lib/containers` in caps mode) to persist images across container restarts.
+A named volume `docker-<repo>-<tool>` is mounted at the daemon data root (`/var/lib/docker` in caps mode, `/home/vscode/.local/share/docker` in standard mode) to persist images across container restarts. The daemon binds its socket at `/tmp/ocf-docker.sock` with `/var/run/docker.sock` symlinked to it, so default-path Docker clients (docker-py, testcontainers, Ryuk) work with zero configuration.
 
 ### Host Identity (git config, SSH keys)
 

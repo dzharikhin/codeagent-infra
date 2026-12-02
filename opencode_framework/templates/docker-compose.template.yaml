@@ -7,7 +7,7 @@ services:
     image: "${OCF_IMAGE_ID}"
     user: "${REMOTE_USER}"
     working_dir: ${OCF_LOCAL_REPO_ROOT:-${PWD}}
-{{PORTS_SECTION}}{{PODMAN_SECURITY}}
+{{PORTS_SECTION}}{{DOCKER_SECURITY}}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     init: true
