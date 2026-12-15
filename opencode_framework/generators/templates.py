@@ -2,7 +2,7 @@
 
 import json
 from importlib.resources import files
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from opencode_framework.agent.registry import (
     DEFAULT_TOOL,
@@ -149,6 +149,53 @@ def managed_entrypoint(binary: str, has_docker: bool) -> str:
 GRADLE_ENV_COMMENT = "# Gradle builds must not keep a daemon alive across restarts"
 GRADLE_OPTS_LINE = 'GRADLE_OPTS="-Dorg.gradle.daemon=false"'
 
+# Managed .env model-stack block ('models' feature, default off). The
+# three keys are ALWAYS present in .env; the values carry the feature
+# state — empty means off, like the OCF_*_PATH mirror keys. The keys
+# must not be dropped even when off: qwen's framework settings.json
+# references ${OCF_MAIN_MODEL}, and qwen leaves an UNSET reference as
+# literal text (a broken model name) while an empty value resolves to
+# "" and falls back to the tool's default model; opencode normalizes an
+# empty {env:...} model away the same way. Managed like GRADLE_OPTS:
+# the fresh render and the .env reconciler emit the same text (via
+# model_stack_env_lines), reconcile fills only empty values when the
+# feature is on, empties only default-valued lines when off (custom
+# values survive), and re-inserts missing keys so the qwen reference
+# can never dangle.
+MODEL_STACK_COMMENT_LINES: Tuple[str, ...] = (
+    "# Model stack ('models' feature, default off). Non-empty values pin the",
+    "# models via env; empty values = feature off — the agent's own default",
+    "# model (or your global config) applies. Keep the keys with empty values",
+    "# instead of deleting them (qwen's framework settings reference them);",
+    "# a per-session pin works via `launch -e OCF_MAIN_MODEL=...`.",
+)
+MODEL_STACK_DEFAULTS: Dict[str, str] = {
+    "OCF_MAIN_MODEL": "anthropic/claude-opus-4-8",
+    "OCF_BUILD_MODEL": "anthropic/claude-sonnet-4-6",
+    "OCF_SMALL_MODEL": "anthropic/claude-haiku-4-6",
+}
+
+
+def model_stack_env_lines(models_enabled: bool) -> List[str]:
+    """Render the managed .env model-stack lines ('models' feature).
+
+    The keys are always present; the values carry the feature state
+    (managed defaults when on, empty — feature off — otherwise). The
+    fresh env render and the .env reconciler's whole-block heal both
+    emit this exact text.
+
+    Args:
+        models_enabled: Whether the 'models' feature is on.
+
+    Returns:
+        The comment plus the three ``KEY=value`` lines.
+    """
+    lines = list(MODEL_STACK_COMMENT_LINES)
+    for key, default in MODEL_STACK_DEFAULTS.items():
+        lines.append(f"{key}={default if models_enabled else ''}")
+    return lines
+
+
 # Legacy .env fragment of the docker feature, kept only as a migration
 # marker: the pinned DOCKER_HOST used to live in .env, which leaked into
 # the build phase through build_docker_env (docker CLI precedence makes
@@ -263,6 +310,19 @@ _README_SECTIONS: Dict[str, Dict[str, str]] = {
             "```sh\n"
             "opencode models\n"
             "```\n"
+            "\n"
+            "### Model selection\n"
+            "\n"
+            "The `models` feature (wizard prompt, default off) pins the model\n"
+            "stack via `.env` (`OCF_MAIN_MODEL`, `OCF_BUILD_MODEL`,\n"
+            "`OCF_SMALL_MODEL` — referenced by the framework config's\n"
+            "`plan`/`build`/`title` agents). With the feature off the keys\n"
+            "stay in `.env` with empty values: OpenCode skips the empty\n"
+            "references and falls back to its own default model, and your\n"
+            "host global config (`~/.config/opencode`) applies. Toggle it\n"
+            "with `ocframework reconfigure`, edit the values freely\n"
+            "(reconfigure never rewrites non-empty values), or pin a model\n"
+            "for one session with `launch -e OCF_MAIN_MODEL=...`.\n"
         ),
         "install": (
             "the `opencode` devcontainer feature "
@@ -388,8 +448,17 @@ _README_SECTIONS: Dict[str, Dict[str, str]] = {
             "### Available Models\n"
             "\n"
             "Models are selected via the model stack in `.env` "
-            "(`OCF_MAIN_MODEL`, `OCF_BUILD_MODEL`, `OCF_SMALL_MODEL`) or in "
-            "the qwen settings layers.\n"
+            "(`OCF_MAIN_MODEL`, `OCF_BUILD_MODEL`, `OCF_SMALL_MODEL` — only "
+            "the main model is wired for qwen) or in the qwen settings "
+            "layers. The `models` feature (wizard prompt, default off) "
+            "manages the stack: with the feature off the keys stay in "
+            "`.env` with empty values — qwen resolves the framework "
+            "settings' `${OCF_MAIN_MODEL}` reference to an empty name and "
+            "falls back to its default model. Keep the keys (empty) rather "
+            "than deleting them; the framework settings reference them, "
+            "and an unset reference breaks qwen's model resolution. "
+            "Toggle with `ocframework reconfigure`; custom values survive "
+            "toggles untouched.\n"
         ),
         "install": (
             "Node.js 22 + `npm install -g @qwen-code/qwen-code` in the "
@@ -481,7 +550,8 @@ _README_SECTIONS: Dict[str, Dict[str, str]] = {
             "in `settings.yaml` (`apiKeyEnv` credential refs; the "
             "`llm-pi-ai` section registers custom providers). The "
             "model-stack env vars (`OCF_MAIN_MODEL`, `OCF_BUILD_MODEL`, "
-            "`OCF_SMALL_MODEL`) are not wired for dsh.\n"
+            "`OCF_SMALL_MODEL`) are not wired for dsh (the `models` "
+            "feature prompt is hidden for this tool).\n"
         ),
         "install": (
             "Node.js 22 + `npm install -g @deepseek-ai/dsh` in the "
@@ -675,6 +745,7 @@ class TemplateHandler:
         gitconfig_path: Optional[str] = None,
         ssh_dir_path: Optional[str] = None,
         ssh_agent_dir: Optional[str] = None,
+        models_enabled: bool = False,
     ) -> str:
         """Render environment template with paths and the tool fragment.
 
@@ -696,6 +767,9 @@ class TemplateHandler:
                 feature is on and the directory exists, else None/""
             ssh_agent_dir: Host ssh-agent socket directory (fixed
                 ``~/.ocframework/ssh-agent`` default), else None/""
+            models_enabled: Whether the 'models' feature is on; drives
+                the model-stack values (managed defaults when on, empty
+                — feature off — otherwise)
 
         Returns:
             Rendered environment template
@@ -708,6 +782,7 @@ class TemplateHandler:
             if "gradle" in (java_build_tools or [])
             else ""
         )
+        model_stack_env = "\n" + "\n".join(model_stack_env_lines(models_enabled))
 
         replacements = {
             "{{AGENT_ENV_TEMPLATE}}": spec.env_template_fragment,
@@ -720,6 +795,7 @@ class TemplateHandler:
             "{{OCF_SSH_DIR_PATH}}": ssh_dir_path or "",
             "{{OCF_SSH_AGENT_DIR}}": ssh_agent_dir or "",
             "{{GRADLE_ENV}}": gradle_env,
+            "{{MODEL_STACK_ENV}}": model_stack_env,
         }
 
         return cls.render_template(template, replacements)

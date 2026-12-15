@@ -96,6 +96,7 @@ class ConfigFilesGenerator(FileGenerator):
             gitconfig_path=host_gitconfig_path(),
             ssh_dir_path=host_ssh_dir_path("ssh" in (ctx.optional_features or [])),
             ssh_agent_dir=str(host_ssh_agent_dir()),
+            models_enabled="models" in (ctx.optional_features or []),
         )
 
         env_path = ctx.config_dir / ".env"

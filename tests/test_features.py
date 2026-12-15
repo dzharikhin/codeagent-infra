@@ -16,6 +16,8 @@ from opencode_framework.generators.templates import (
     GRADLE_ENV_COMMENT,
     GRADLE_OPTS_LINE,
     M2_SETTINGS_MOUNT_LINE,
+    MODEL_STACK_COMMENT_LINES,
+    MODEL_STACK_DEFAULTS,
     NPMRC_MOUNT_LINE,
     SSH_AGENT_MOUNT_LINE,
     SSH_AGENT_SOCK_ENV_LINE,
@@ -23,6 +25,7 @@ from opencode_framework.generators.templates import (
     TESTCONTAINERS_RYUK_ENV_LINE,
     TemplateHandler,
     managed_entrypoint,
+    model_stack_env_lines,
     ssh_file_mount_line,
 )
 from opencode_framework.sandbox import features
@@ -1381,7 +1384,11 @@ class TestUpdateFeatures:
         monkeypatch.setattr(
             features,
             "prompt_feature_changes",
-            lambda cur, jbt, ssh=None: (list(cur), list(jbt or []), []),
+            lambda cur, jbt, ssh=None, agent_tool=None: (
+                list(cur),
+                list(jbt or []),
+                [],
+            ),
         )
         monkeypatch.setattr(features, "prompt_port_mappings", lambda cur=None: [])
 
@@ -1438,7 +1445,11 @@ class TestUpdateFeatures:
         monkeypatch.setattr(
             features,
             "prompt_feature_changes",
-            lambda cur, jbt, ssh=None: (list(cur), list(jbt or []), []),
+            lambda cur, jbt, ssh=None, agent_tool=None: (
+                list(cur),
+                list(jbt or []),
+                [],
+            ),
         )
         monkeypatch.setattr(features, "prompt_port_mappings", lambda cur=None: [])
         opencode_dir = self._seed_opencode(tmp_path, ["docker"])
@@ -1484,7 +1495,11 @@ class TestUpdateFeatures:
         monkeypatch.setattr(
             features,
             "prompt_feature_changes",
-            lambda cur, jbt, ssh=None: (list(cur), list(jbt or []), []),
+            lambda cur, jbt, ssh=None, agent_tool=None: (
+                list(cur),
+                list(jbt or []),
+                [],
+            ),
         )
         monkeypatch.setattr(features, "prompt_port_mappings", lambda cur=None: [])
         opencode_dir = self._seed_opencode(tmp_path, ["python"])
@@ -1503,7 +1518,11 @@ class TestUpdateFeatures:
         monkeypatch.setattr(
             features,
             "prompt_feature_changes",
-            lambda cur, jbt, ssh=None: (["python", "docker", "java"], ["maven"], []),
+            lambda cur, jbt, ssh=None, agent_tool=None: (
+                ["python", "docker", "java"],
+                ["maven"],
+                [],
+            ),
         )
         monkeypatch.setattr(features, "prompt_port_mappings", lambda cur=None: [])
         opencode_dir = self._seed_opencode(tmp_path, ["python"])
@@ -1527,7 +1546,7 @@ class TestUpdateFeatures:
         monkeypatch.setattr(
             features,
             "prompt_feature_changes",
-            lambda cur, jbt, ssh=None: (["python"], [], []),
+            lambda cur, jbt, ssh=None, agent_tool=None: (["python"], [], []),
         )
         opencode_dir = self._seed_opencode(tmp_path, [])
         (opencode_dir / "docker-compose.yaml").unlink()
@@ -1545,7 +1564,11 @@ class TestUpdateFeatures:
         monkeypatch.setattr(
             features,
             "prompt_feature_changes",
-            lambda cur, jbt, ssh=None: (list(cur), list(jbt or []), []),
+            lambda cur, jbt, ssh=None, agent_tool=None: (
+                list(cur),
+                list(jbt or []),
+                [],
+            ),
         )
         monkeypatch.setattr(
             features, "prompt_port_mappings", lambda cur=None: ["8080:8080"]
@@ -1571,7 +1594,7 @@ class TestUpdateFeatures:
         opencode_dir = self._seed_opencode(tmp_path, ["java"])
 
         # Monkeypatch prompt to change java build tools to gradle
-        def mock_prompt(cur, jbt, ssh=None):
+        def mock_prompt(cur, jbt, ssh=None, agent_tool=None):
             # Keep java enabled, change build tools
             if "java" in cur:
                 jbt = ["gradle"]
@@ -1627,7 +1650,11 @@ class TestUpdateFeatures:
         monkeypatch.setattr(
             features,
             "prompt_feature_changes",
-            lambda cur, jbt, ssh=None: (list(cur), list(jbt or []), []),
+            lambda cur, jbt, ssh=None, agent_tool=None: (
+                list(cur),
+                list(jbt or []),
+                [],
+            ),
         )
         monkeypatch.setattr(features, "prompt_port_mappings", lambda cur=None: [])
 
@@ -1652,7 +1679,11 @@ class TestUpdateFeatures:
         monkeypatch.setattr(
             features,
             "prompt_feature_changes",
-            lambda cur, jbt, ssh=None: (list(cur), list(jbt or []), []),
+            lambda cur, jbt, ssh=None, agent_tool=None: (
+                list(cur),
+                list(jbt or []),
+                [],
+            ),
         )
         monkeypatch.setattr(features, "prompt_port_mappings", lambda cur=None: [])
 
@@ -1673,7 +1704,7 @@ class TestUpdateFeatures:
         monkeypatch.setattr(
             features,
             "prompt_feature_changes",
-            lambda cur, jbt, ssh=None: (["java"], ["gradle"], []),
+            lambda cur, jbt, ssh=None, agent_tool=None: (["java"], ["gradle"], []),
         )
         monkeypatch.setattr(features, "prompt_port_mappings", lambda cur=None: [])
         monkeypatch.setattr(features, "host_npmrc_path", lambda: "/home/alice/.npmrc")
@@ -1700,7 +1731,11 @@ class TestUpdateFeatures:
         monkeypatch.setattr(
             features,
             "prompt_feature_changes",
-            lambda cur, jbt, ssh=None: (["docker"], list(jbt or []), []),
+            lambda cur, jbt, ssh=None, agent_tool=None: (
+                ["docker"],
+                list(jbt or []),
+                [],
+            ),
         )
         monkeypatch.setattr(features, "prompt_port_mappings", lambda cur=None: [])
         monkeypatch.setattr(features, "host_npmrc_path", lambda: "")
@@ -1731,7 +1766,7 @@ class TestUpdateFeatures:
         monkeypatch.setattr(
             features,
             "prompt_feature_changes",
-            lambda cur, jbt, ssh=None: (
+            lambda cur, jbt, ssh=None, agent_tool=None: (
                 ["python", "ssh"],
                 [],
                 ["config", "known_hosts"],
@@ -2160,7 +2195,9 @@ class TestReconcileAuthStub:
         )
 
         assert (
-            features.reconcile_env_for_features(env_path, [], agent_tool="opencode")
+            features.reconcile_env_for_features(
+                env_path, [], models_enabled=False, agent_tool="opencode"
+            )
             is True
         )
         content = env_path.read_text()
@@ -2181,7 +2218,9 @@ class TestReconcileAuthStub:
         )
 
         assert (
-            features.reconcile_env_for_features(env_path, [], agent_tool="opencode")
+            features.reconcile_env_for_features(
+                env_path, [], models_enabled=False, agent_tool="opencode"
+            )
             is True
         )
         assert "OCF_GLOBAL_AUTH_PATH=${OCF_LOCAL_FRAMEWORK_PATH}/framework-config" in (
@@ -2195,7 +2234,9 @@ class TestReconcileAuthStub:
 
         # Mirror-key insertion may change the file; the auth line itself
         # must stay untouched when no stub is resolvable.
-        features.reconcile_env_for_features(env_path, [], agent_tool="opencode")
+        features.reconcile_env_for_features(
+            env_path, [], models_enabled=False, agent_tool="opencode"
+        )
         assert "OCF_GLOBAL_AUTH_PATH=/host/auth.json" in env_path.read_text()
 
     def test_dsh_auth_path_untouched(self, tmp_path: Path, monkeypatch):
@@ -2206,7 +2247,9 @@ class TestReconcileAuthStub:
             tmp_path, framework, "/home/alice/.dsh/.credentials.yaml"
         )
 
-        features.reconcile_env_for_features(env_path, [], agent_tool="dsh")
+        features.reconcile_env_for_features(
+            env_path, [], models_enabled=False, agent_tool="dsh"
+        )
         assert (
             "OCF_GLOBAL_AUTH_PATH=/home/alice/.dsh/.credentials.yaml"
             in env_path.read_text()
@@ -2221,7 +2264,11 @@ class TestAgentVersionPinWarning:
         monkeypatch.setattr(
             features,
             "prompt_feature_changes",
-            lambda cur, jbt, ssh=None: (list(cur), list(jbt or []), []),
+            lambda cur, jbt, ssh=None, agent_tool=None: (
+                list(cur),
+                list(jbt or []),
+                [],
+            ),
         )
         monkeypatch.setattr(features, "prompt_port_mappings", lambda cur=None: [])
         opencode_dir = tmp_path / ".opencode"
@@ -2253,7 +2300,11 @@ class TestAgentVersionPinWarning:
         monkeypatch.setattr(
             features,
             "prompt_feature_changes",
-            lambda cur, jbt, ssh=None: (list(cur), list(jbt or []), []),
+            lambda cur, jbt, ssh=None, agent_tool=None: (
+                list(cur),
+                list(jbt or []),
+                [],
+            ),
         )
         monkeypatch.setattr(features, "prompt_port_mappings", lambda cur=None: [])
         opencode_dir = tmp_path / ".opencode"
@@ -2284,6 +2335,9 @@ class TestAgentVersionPinWarning:
 class TestReconcileEnvForFeatures:
     """Tests for features.reconcile_env_for_features."""
 
+    # A "models on" harness: all three stack keys carry the managed
+    # defaults (what a pre-feature harness looked like, and what a fresh
+    # models-on init renders, minus the comment block).
     BASE_ENV = (
         "REMOTE_USER=root\n"
         "OCF_LOCAL_FRAMEWORK_PATH=/opt/framework\n"
@@ -2295,6 +2349,8 @@ class TestReconcileEnvForFeatures:
         "OCF_SSH_AGENT_DIR=/home/alice/.ocframework/ssh-agent\n"
         "OCF_AGENT_TOOL=opencode\n"
         "OCF_MAIN_MODEL=anthropic/claude-opus-4-8\n"
+        "OCF_BUILD_MODEL=anthropic/claude-sonnet-4-6\n"
+        "OCF_SMALL_MODEL=anthropic/claude-haiku-4-6\n"
     )
 
     def _seed(self, tmp_path: Path, text: str = None) -> Path:
@@ -2309,7 +2365,10 @@ class TestReconcileEnvForFeatures:
         monkeypatch.setattr(features, "host_ssh_dir_path", lambda _: "")
         env_path = self._seed(tmp_path)
 
-        assert features.reconcile_env_for_features(env_path, []) is False
+        assert (
+            features.reconcile_env_for_features(env_path, [], models_enabled=True)
+            is False
+        )
         assert env_path.read_text() == self.BASE_ENV
 
     def test_sets_mirror_paths_from_host_state(self, tmp_path: Path, monkeypatch):
@@ -2323,7 +2382,12 @@ class TestReconcileEnvForFeatures:
         monkeypatch.setattr(features, "host_ssh_dir_path", lambda _: "")
         env_path = self._seed(tmp_path)
 
-        assert features.reconcile_env_for_features(env_path, ["maven"]) is True
+        assert (
+            features.reconcile_env_for_features(
+                env_path, ["maven"], models_enabled=True
+            )
+            is True
+        )
         content = env_path.read_text()
         assert "OCF_NPMRC_PATH=/home/alice/.npmrc" in content
         assert "OCF_M2_SETTINGS_PATH=/home/alice/.m2/settings.xml" in content
@@ -2345,7 +2409,10 @@ class TestReconcileEnvForFeatures:
             ),
         )
 
-        assert features.reconcile_env_for_features(env_path, []) is True
+        assert (
+            features.reconcile_env_for_features(env_path, [], models_enabled=True)
+            is True
+        )
         content = env_path.read_text()
         assert "OCF_NPMRC_PATH=\n" in content
         assert "/home/alice/.npmrc" not in content
@@ -2370,7 +2437,12 @@ class TestReconcileEnvForFeatures:
             ),
         )
 
-        assert features.reconcile_env_for_features(env_path, ["gradle"]) is True
+        assert (
+            features.reconcile_env_for_features(
+                env_path, ["gradle"], models_enabled=True
+            )
+            is True
+        )
         assert "OCF_M2_SETTINGS_PATH=\n" in env_path.read_text()
 
     def test_adds_gradle_opts_when_selected(self, tmp_path: Path, monkeypatch):
@@ -2380,7 +2452,12 @@ class TestReconcileEnvForFeatures:
         monkeypatch.setattr(features, "host_ssh_dir_path", lambda _: "")
         env_path = self._seed(tmp_path)
 
-        assert features.reconcile_env_for_features(env_path, ["gradle"]) is True
+        assert (
+            features.reconcile_env_for_features(
+                env_path, ["gradle"], models_enabled=True
+            )
+            is True
+        )
         content = env_path.read_text()
         assert f"{GRADLE_ENV_COMMENT}\n{GRADLE_OPTS_LINE}" in content
 
@@ -2397,7 +2474,12 @@ class TestReconcileEnvForFeatures:
         )
         env_path = self._seed(tmp_path, seed)
 
-        assert features.reconcile_env_for_features(env_path, ["gradle"]) is False
+        assert (
+            features.reconcile_env_for_features(
+                env_path, ["gradle"], models_enabled=True
+            )
+            is False
+        )
 
     def test_gradle_line_removed_when_deselected(self, tmp_path: Path, monkeypatch):
         monkeypatch.setattr(features, "host_npmrc_path", lambda: "")
@@ -2410,7 +2492,10 @@ class TestReconcileEnvForFeatures:
         )
         env_path = self._seed(tmp_path, seed)
 
-        assert features.reconcile_env_for_features(env_path, []) is True
+        assert (
+            features.reconcile_env_for_features(env_path, [], models_enabled=True)
+            is True
+        )
         content = env_path.read_text()
         assert "GRADLE_OPTS" not in content
         assert GRADLE_ENV_COMMENT not in content
@@ -2428,7 +2513,12 @@ class TestReconcileEnvForFeatures:
         )
         env_path = self._seed(tmp_path, seed)
 
-        assert features.reconcile_env_for_features(env_path, ["gradle"]) is True
+        assert (
+            features.reconcile_env_for_features(
+                env_path, ["gradle"], models_enabled=True
+            )
+            is True
+        )
         content = env_path.read_text()
         assert GRADLE_OPTS_LINE in content
         assert "-Xmx1g" not in content
@@ -2444,7 +2534,10 @@ class TestReconcileEnvForFeatures:
         )
         env_path = self._seed(tmp_path, seed)
 
-        assert features.reconcile_env_for_features(env_path, []) is False
+        assert (
+            features.reconcile_env_for_features(env_path, [], models_enabled=True)
+            is False
+        )
         assert 'GRADLE_OPTS="-Xmx1g"' in env_path.read_text()
 
     def test_inserts_missing_keys_after_anchors(self, tmp_path: Path, monkeypatch):
@@ -2461,7 +2554,12 @@ class TestReconcileEnvForFeatures:
         )
         env_path = self._seed(tmp_path, legacy)
 
-        assert features.reconcile_env_for_features(env_path, ["gradle"]) is True
+        assert (
+            features.reconcile_env_for_features(
+                env_path, ["gradle"], models_enabled=True
+            )
+            is True
+        )
         content = env_path.read_text()
         assert "OCF_NPMRC_PATH=/home/alice/.npmrc" in content
         assert "OCF_M2_SETTINGS_PATH=" in content
@@ -2486,7 +2584,10 @@ class TestReconcileEnvForFeatures:
             ),
         )
 
-        assert features.reconcile_env_for_features(env_path, []) is True
+        assert (
+            features.reconcile_env_for_features(env_path, [], models_enabled=True)
+            is True
+        )
         content = env_path.read_text()
         assert "OCF_GITCONFIG_PATH=/home/alice/.gitconfig\n" in content
         assert "/stale/path" not in content
@@ -2507,11 +2608,17 @@ class TestReconcileEnvForFeatures:
             ),
         )
 
-        assert features.reconcile_env_for_features(env_path, [], ssh_enabled=True) is (
-            False
+        assert (
+            features.reconcile_env_for_features(
+                env_path, [], models_enabled=True, ssh_enabled=True
+            )
+            is False
         )
         assert (
-            features.reconcile_env_for_features(env_path, [], ssh_enabled=False) is True
+            features.reconcile_env_for_features(
+                env_path, [], models_enabled=True, ssh_enabled=False
+            )
+            is True
         )
         assert "OCF_SSH_DIR_PATH=\n" in env_path.read_text()
 
@@ -2537,7 +2644,9 @@ class TestReconcileEnvForFeatures:
         env_path = self._seed(tmp_path, legacy)
 
         assert (
-            features.reconcile_env_for_features(env_path, ["gradle"], ssh_enabled=True)
+            features.reconcile_env_for_features(
+                env_path, ["gradle"], models_enabled=False, ssh_enabled=True
+            )
             is True
         )
         lines = env_path.read_text().split("\n")
@@ -2557,7 +2666,10 @@ class TestReconcileEnvForFeatures:
         monkeypatch.setattr(features, "host_ssh_dir_path", lambda _: "")
         env_path = self._seed(tmp_path)
 
-        assert features.reconcile_env_for_features(env_path, []) is False
+        assert (
+            features.reconcile_env_for_features(env_path, [], models_enabled=True)
+            is False
+        )
         assert "DOCKER_HOST" not in env_path.read_text()
 
     def test_legacy_managed_docker_host_stripped_when_docker_selected(
@@ -2575,7 +2687,10 @@ class TestReconcileEnvForFeatures:
         )
         env_path = self._seed(tmp_path, seed)
 
-        assert features.reconcile_env_for_features(env_path, []) is True
+        assert (
+            features.reconcile_env_for_features(env_path, [], models_enabled=True)
+            is True
+        )
         content = env_path.read_text()
         assert DOCKER_HOST_LINE not in content
         assert DOCKER_ENV_COMMENT not in content
@@ -2593,7 +2708,10 @@ class TestReconcileEnvForFeatures:
         )
         env_path = self._seed(tmp_path, seed)
 
-        assert features.reconcile_env_for_features(env_path, []) is True
+        assert (
+            features.reconcile_env_for_features(env_path, [], models_enabled=True)
+            is True
+        )
         content = env_path.read_text()
         assert "DOCKER_HOST" not in content
         assert DOCKER_ENV_COMMENT not in content
@@ -2611,8 +2729,316 @@ class TestReconcileEnvForFeatures:
         )
         env_path = self._seed(tmp_path, seed)
 
-        assert features.reconcile_env_for_features(env_path, []) is False
+        assert (
+            features.reconcile_env_for_features(env_path, [], models_enabled=True)
+            is False
+        )
         assert "DOCKER_HOST=tcp://elsewhere:2375" in env_path.read_text()
+
+
+class TestReconcileModelStack:
+    """The 'models' feature values in reconcile_env_for_features."""
+
+    def _stub_hosts(self, monkeypatch) -> None:
+        monkeypatch.setattr(features, "host_npmrc_path", lambda: "")
+        monkeypatch.setattr(features, "host_m2_settings_path", lambda _: "")
+        monkeypatch.setattr(features, "host_gitconfig_path", lambda: "")
+        monkeypatch.setattr(features, "host_ssh_dir_path", lambda _: "")
+
+    def test_models_off_empties_managed_defaults(self, tmp_path: Path, monkeypatch):
+        """Feature off: managed default values are emptied but the keys
+        stay present (empty = off, never absent — qwen's framework
+        settings reference the vars)."""
+        self._stub_hosts(monkeypatch)
+        env_path = tmp_path / ".env"
+        env_path.write_text(TestReconcileEnvForFeatures.BASE_ENV)
+
+        assert (
+            features.reconcile_env_for_features(env_path, [], models_enabled=False)
+            is True
+        )
+        content = env_path.read_text()
+        for key in MODEL_STACK_DEFAULTS:
+            assert f"{key}=\n" in content
+
+    def test_models_off_preserves_custom_values(self, tmp_path: Path, monkeypatch):
+        """Custom values survive the off state (GRADLE_OPTS semantics:
+        only managed defaults are emptied)."""
+        self._stub_hosts(monkeypatch)
+        seed = TestReconcileEnvForFeatures.BASE_ENV
+        for key in MODEL_STACK_DEFAULTS:
+            seed = seed.replace(
+                f"{key}={MODEL_STACK_DEFAULTS[key]}", f"{key}=custom/{key}"
+            )
+        env_path = tmp_path / ".env"
+        env_path.write_text(seed)
+
+        assert (
+            features.reconcile_env_for_features(env_path, [], models_enabled=False)
+            is False
+        )
+        for key in MODEL_STACK_DEFAULTS:
+            assert f"{key}=custom/{key}" in env_path.read_text()
+
+    def test_models_on_fills_empty_values(self, tmp_path: Path, monkeypatch):
+        """Feature on: empty values are filled with the managed
+        defaults; already-set values survive untouched."""
+        self._stub_hosts(monkeypatch)
+        seed = TestReconcileEnvForFeatures.BASE_ENV
+        for key in MODEL_STACK_DEFAULTS:
+            seed = seed.replace(f"{key}={MODEL_STACK_DEFAULTS[key]}", f"{key}=")
+        env_path = tmp_path / ".env"
+        env_path.write_text(seed)
+
+        assert (
+            features.reconcile_env_for_features(env_path, [], models_enabled=True)
+            is True
+        )
+        content = env_path.read_text()
+        for key, default in MODEL_STACK_DEFAULTS.items():
+            assert f"{key}={default}\n" in content
+
+    def test_models_on_preserves_custom_values(self, tmp_path: Path, monkeypatch):
+        """Feature on: non-empty values win over the managed defaults
+        (reconfigure fills only empty slots)."""
+        self._stub_hosts(monkeypatch)
+        env_path = tmp_path / ".env"
+        env_path.write_text(
+            TestReconcileEnvForFeatures.BASE_ENV.replace(
+                "OCF_BUILD_MODEL=anthropic/claude-sonnet-4-6",
+                "OCF_BUILD_MODEL=openai/gpt-5.2",
+            )
+        )
+
+        assert (
+            features.reconcile_env_for_features(env_path, [], models_enabled=True)
+            is False
+        )
+        assert "OCF_BUILD_MODEL=openai/gpt-5.2" in env_path.read_text()
+
+    def test_models_roundtrip_is_idempotent(self, tmp_path: Path, monkeypatch):
+        """A second reconcile of the same state changes nothing: the
+        managed defaults are emptied once, then stay empty."""
+        self._stub_hosts(monkeypatch)
+        env_path = tmp_path / ".env"
+        env_path.write_text(TestReconcileEnvForFeatures.BASE_ENV)
+
+        assert (
+            features.reconcile_env_for_features(env_path, [], models_enabled=False)
+            is True
+        )
+        assert (
+            features.reconcile_env_for_features(env_path, [], models_enabled=False)
+            is False
+        )
+        for key in MODEL_STACK_DEFAULTS:
+            assert f"{key}=\n" in env_path.read_text()
+
+    def test_models_keys_healed_as_block_when_all_missing(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """Whole-block deletion heals with the full managed block after
+        OCF_AGENT_VERSION (matching the fresh render); a second heal is
+        a no-op (byte-stable)."""
+        self._stub_hosts(monkeypatch)
+        env_path = tmp_path / ".env"
+        env_path.write_text("OCF_AGENT_VERSION=latest\nOCF_AGENT_TOOL=opencode\n")
+
+        assert (
+            features.reconcile_env_for_features(env_path, [], models_enabled=False)
+            is True
+        )
+        content = env_path.read_text()
+        lines = content.split("\n")
+        idx_version = lines.index("OCF_AGENT_VERSION=latest")
+        block = model_stack_env_lines(False)
+        assert "\n".join(block) in content
+        for line in block:
+            assert lines.index(line) > idx_version
+
+        assert (
+            features.reconcile_env_for_features(env_path, [], models_enabled=False)
+            is False
+        )
+
+    def test_models_partial_heal_inserts_only_missing_keys(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """Partial deletion inserts only the missing keys, without the
+        comment block; existing values are untouched."""
+        self._stub_hosts(monkeypatch)
+        env_path = tmp_path / ".env"
+        env_path.write_text(
+            "OCF_AGENT_VERSION=latest\n"
+            "OCF_MAIN_MODEL=zai/glm-5.1\n"
+            "OCF_AGENT_TOOL=opencode\n"
+        )
+
+        assert (
+            features.reconcile_env_for_features(env_path, [], models_enabled=False)
+            is True
+        )
+        content = env_path.read_text()
+        assert "OCF_MAIN_MODEL=zai/glm-5.1" in content
+        assert "OCF_BUILD_MODEL=\n" in content
+        assert "OCF_SMALL_MODEL=\n" in content
+        assert MODEL_STACK_COMMENT_LINES[0] not in content
+
+    def test_models_export_prefixed_lines_normalized(self, tmp_path: Path, monkeypatch):
+        """export-prefixed model lines are normalized to the managed
+        bare KEY= form (and keep the feature semantics)."""
+        self._stub_hosts(monkeypatch)
+        env_path = tmp_path / ".env"
+        env_path.write_text("export OCF_MAIN_MODEL=\nOCF_AGENT_TOOL=opencode\n")
+
+        assert (
+            features.reconcile_env_for_features(env_path, [], models_enabled=True)
+            is True
+        )
+        content = env_path.read_text()
+        assert "export OCF_MAIN_MODEL" not in content
+        assert "OCF_MAIN_MODEL=anthropic/claude-opus-4-8\n" in content
+
+    def test_models_duplicate_lines_deduplicated(self, tmp_path: Path, monkeypatch):
+        """Duplicate model-key lines are collapsed to the first
+        occurrence (mirroring the mirror-key handling)."""
+        self._stub_hosts(monkeypatch)
+        env_path = tmp_path / ".env"
+        env_path.write_text(
+            "OCF_MAIN_MODEL=custom/model\n"
+            "OCF_MAIN_MODEL=anthropic/claude-opus-4-8\n"
+            "OCF_AGENT_TOOL=opencode\n"
+        )
+
+        assert (
+            features.reconcile_env_for_features(env_path, [], models_enabled=False)
+            is True
+        )
+        content = env_path.read_text()
+        assert content.count("OCF_MAIN_MODEL=") == 1
+        assert "OCF_MAIN_MODEL=custom/model\n" in content
+
+
+class TestModelsFeatureInUpdateFeatures:
+    """update_features detection and reconciliation of the models feature."""
+
+    def _seed_harness(self, tmp_path: Path, env_text: str) -> Path:
+        opencode_dir = tmp_path / ".opencode"
+        opencode_dir.mkdir()
+        dc = {
+            "features": {},
+            "initializeCommand": DevcontainerGenerator._build_dockerfile_initializer(
+                "opencode", []
+            ),
+        }
+        DevcontainerGenerator._add_agent_install(
+            dc, dc["features"], get_tool_spec("opencode")
+        )
+        (opencode_dir / "devcontainer.json").write_text(json.dumps(dc, indent=2) + "\n")
+        (opencode_dir / "docker-compose.yaml").write_text(
+            TemplateHandler.render_compose_template(tmp_path.name, [])
+        )
+        (opencode_dir / ".env").write_text(env_text)
+        return opencode_dir
+
+    def test_detects_models_from_non_empty_env_values(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """The feature state lives in .env (no devcontainer/compose
+        footprint): any non-empty value means on, so an existing
+        models-on harness is byte-stable under a non-interactive
+        reconfigure."""
+        monkeypatch.setattr(features, "is_interactive", lambda: False)
+        monkeypatch.setattr(features, "host_npmrc_path", lambda: "")
+        monkeypatch.setattr(features, "host_m2_settings_path", lambda _: "")
+        monkeypatch.setattr(features, "host_gitconfig_path", lambda: "")
+        monkeypatch.setattr(features, "host_ssh_dir_path", lambda _: "")
+        env_text = TestReconcileEnvForFeatures.BASE_ENV
+        opencode_dir = self._seed_harness(tmp_path, env_text)
+
+        features.update_features(opencode_dir, tmp_path.name, "opencode")
+
+        assert (opencode_dir / ".env").read_text() == env_text
+
+    def test_deselection_empties_managed_defaults(self, tmp_path: Path, monkeypatch):
+        """Toggling the feature off in the prompt empties the managed
+        default values while keeping the keys (empty = off, never
+        absent); custom values would survive (reconcile semantics)."""
+        monkeypatch.setattr(features, "is_interactive", lambda: True)
+        monkeypatch.setattr(
+            features,
+            "prompt_feature_changes",
+            lambda cur, jbt, ssh=None, agent_tool=None: ([], [], []),
+        )
+        monkeypatch.setattr(features, "prompt_port_mappings", lambda cur=None: [])
+        monkeypatch.setattr(features, "host_npmrc_path", lambda: "")
+        monkeypatch.setattr(features, "host_m2_settings_path", lambda _: "")
+        monkeypatch.setattr(features, "host_gitconfig_path", lambda: "")
+        monkeypatch.setattr(features, "host_ssh_dir_path", lambda _: "")
+        env_text = TestReconcileEnvForFeatures.BASE_ENV
+        opencode_dir = self._seed_harness(tmp_path, env_text)
+
+        features.update_features(opencode_dir, tmp_path.name, "opencode")
+
+        content = (opencode_dir / ".env").read_text()
+        for key in MODEL_STACK_DEFAULTS:
+            assert f"{key}=\n" in content
+
+    def test_warns_when_custom_values_survive_feature_off(
+        self, tmp_path: Path, monkeypatch, capsys
+    ):
+        """Custom values surviving the off state are reported (YELLOW),
+        so the user knows models are still pinned via env."""
+        monkeypatch.setattr(features, "is_interactive", lambda: True)
+        monkeypatch.setattr(
+            features,
+            "prompt_feature_changes",
+            lambda cur, jbt, ssh=None, agent_tool=None: ([], [], []),
+        )
+        monkeypatch.setattr(features, "prompt_port_mappings", lambda cur=None: [])
+        monkeypatch.setattr(features, "host_npmrc_path", lambda: "")
+        monkeypatch.setattr(features, "host_m2_settings_path", lambda _: "")
+        monkeypatch.setattr(features, "host_gitconfig_path", lambda: "")
+        monkeypatch.setattr(features, "host_ssh_dir_path", lambda _: "")
+        env_text = TestReconcileEnvForFeatures.BASE_ENV.replace(
+            "OCF_MAIN_MODEL=anthropic/claude-opus-4-8", "OCF_MAIN_MODEL=zai/glm-5.1"
+        )
+        opencode_dir = self._seed_harness(tmp_path, env_text)
+
+        features.update_features(opencode_dir, tmp_path.name, "opencode")
+
+        out = capsys.readouterr().out
+        assert "OCF_MAIN_MODEL=zai/glm-5.1" in out
+        assert "custom model-stack values" in out
+        assert "OCF_MAIN_MODEL=zai/glm-5.1" in (opencode_dir / ".env").read_text()
+
+
+class TestModelsFeaturePromptGating:
+    """The models prompt is gated on ToolSpec.model_env_stack."""
+
+    @pytest.fixture(autouse=True)
+    def _stub_confirm(self, monkeypatch):
+        asked: List[str] = []
+        monkeypatch.setattr(
+            features,
+            "_prompt_single_feature",
+            lambda key, desc, default: asked.append(key) or False,
+        )
+        self.asked = asked
+
+    def test_offered_for_opencode(self):
+        selected, _, _ = features.prompt_feature_changes([], agent_tool="opencode")
+        assert "models" in self.asked
+        assert "models" not in selected
+
+    def test_offered_for_qwen(self):
+        features.prompt_feature_changes([], agent_tool="qwen")
+        assert "models" in self.asked
+
+    def test_hidden_for_dsh(self):
+        selected, _, _ = features.prompt_feature_changes([], agent_tool="dsh")
+        assert "models" not in self.asked
+        assert "models" not in selected
 
 
 class TestParseSshFiles:
@@ -2965,7 +3391,10 @@ class TestReconcileSshAgentDir:
 
     def test_inserted_when_missing(self, tmp_path: Path):
         env_path = self._seed_without_key(tmp_path)
-        assert features.reconcile_env_for_features(env_path, []) is True
+        assert (
+            features.reconcile_env_for_features(env_path, [], models_enabled=True)
+            is True
+        )
         content = env_path.read_text()
         assert "OCF_SSH_AGENT_DIR=/home/alice/.ocframework/ssh-agent" in content
         assert "OCF_SSH_DIR_PATH=\n" in content
@@ -2982,12 +3411,15 @@ class TestReconcileSshAgentDir:
                 "OCF_SSH_AGENT_DIR=/custom/agent-dir",
             )
         )
-        assert features.reconcile_env_for_features(env_path, []) is False
+        assert (
+            features.reconcile_env_for_features(env_path, [], models_enabled=True)
+            is False
+        )
         assert "OCF_SSH_AGENT_DIR=/custom/agent-dir" in env_path.read_text()
 
     def test_inserted_after_ssh_dir_key(self, tmp_path: Path):
         env_path = self._seed_without_key(tmp_path)
-        features.reconcile_env_for_features(env_path, [])
+        features.reconcile_env_for_features(env_path, [], models_enabled=True)
         lines = env_path.read_text().splitlines()
         assert lines.index("OCF_SSH_DIR_PATH=") < lines.index(
             "OCF_SSH_AGENT_DIR=/home/alice/.ocframework/ssh-agent"

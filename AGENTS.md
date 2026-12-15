@@ -112,7 +112,8 @@ All commands require a valid framework repository (installed via
   server that dies with the client; `ToolSpec.tui_args`, skipped when the
   user passes args after `--`).
 - `ocframework reconfigure [--tool <t>] [--same]` — reconcile features/env
-  (host mirror paths, `GRADLE_OPTS`, the v2 auth-stub pin), re-render the
+  (host mirror paths, `GRADLE_OPTS`, the v2 auth-stub pin, the `models`
+  feature's model-stack values), re-render the
   Dockerfile-generating `initializeCommand` from current framework code
   (migrating legacy keys such as `docker-in-docker:2`, swapping legacy
   agent install feature keys and stripping legacy agent env lines like
@@ -179,7 +180,7 @@ tool-specific ones must be prefixed.
 | sandbox | `OCF_IMAGE_ID`, `OCF_LOCAL_FRAMEWORK_PATH`, `OCF_LOCAL_PROJECTS_DIR`, `OCF_LOCAL_REPO_ROOT`, `OCF_REMOTE_FRAMEWORK_CONFIG_PATH`, `OCF_SESSION_SUFFIX`, `OCF_NPMRC_PATH`, `OCF_M2_SETTINGS_PATH`, `OCF_GITCONFIG_PATH`, `OCF_SSH_DIR_PATH`, `OCF_SSH_AGENT_DIR` |
 | agent tool | `OCF_AGENT_TOOL`, `OCF_AGENT_VERSION` |
 | agent layers | `OCF_GLOBAL_CONFIG_PATH` (dir for opencode, file for qwen/dsh), `OCF_GLOBAL_AUTH_PATH` (opencode, dsh) |
-| agent defaults via env | `OCF_MAIN_MODEL`, `OCF_BUILD_MODEL`, `OCF_SMALL_MODEL` |
+| agent defaults via env | `OCF_MAIN_MODEL`, `OCF_BUILD_MODEL`, `OCF_SMALL_MODEL` (opt-in `models` feature, default off; keys always present in `.env` — empty value = off, never deleted, because qwen's framework settings reference the vars; custom values survive toggles, missing keys healed by `reconfigure`) |
 | tool-native (agent's own contract, never OCF-prefixed) | `OPENCODE_*`, `QWEN_*`, `DSH_*`, `DEEPSEEK_API_KEY`, `DEEPSEEK_SEARCH_BASE_URL` |
 | feature defaults (feature's own client contract, framework-managed) | `GRADLE_OPTS` (pinned to `-Dorg.gradle.daemon=false` in `.env` when the gradle feature is selected), `DOCKER_HOST` (pinned to `unix:///var/run/docker.sock` as a managed compose `environment:` entry when the docker feature is selected — never in `.env`, where it would leak into the build phase) |
 

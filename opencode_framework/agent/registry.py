@@ -169,6 +169,13 @@ class ToolSpec:
     # (opencode drops the whole OPENCODE_CLI_CONFIG_CONTENT silently
     # when it does not decode); launch warns on invalid values.
     json_env_vars: Tuple[str, ...] = ()
+    # Whether the model-stack env vars (OCF_MAIN_MODEL, OCF_BUILD_MODEL,
+    # OCF_SMALL_MODEL) are wired into the tool's configuration: the
+    # opencode framework config references them via {env:...}, qwen's
+    # framework settings via ${...}. dsh has no such wiring, so the
+    # 'models' feature prompt stays hidden for it (the .env keys are
+    # still rendered and passed through, just unused).
+    model_env_stack: bool = False
 
 
 _OPENCODE_CONFIG_DIRNAME = ".opencode"
@@ -297,6 +304,7 @@ OPENCODE_TOOL_SPEC = ToolSpec(
     legacy_env_lines=(_OPENCODE_LEGACY_TUI_ENV_LINE,),
     mirror_host_auth=False,
     json_env_vars=("OPENCODE_CLI_CONFIG_CONTENT",),
+    model_env_stack=True,
 )
 
 QWEN_TOOL_SPEC = ToolSpec(
@@ -339,6 +347,7 @@ QWEN_TOOL_SPEC = ToolSpec(
     stub_relpath=("qwen", "stubs", "stub-qwen-settings.json"),
     context_files=("QWEN.md", "AGENTS.md"),
     acp=AcpSpec(args=("--acp",), unsupported_remediation=""),
+    model_env_stack=True,
 )
 
 DSH_TOOL_SPEC = ToolSpec(

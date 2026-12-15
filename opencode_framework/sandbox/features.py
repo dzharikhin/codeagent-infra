@@ -3,7 +3,7 @@
 import json
 import sys
 from pathlib import Path, PurePosixPath
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import typer
 from dotenv import dotenv_values
@@ -24,7 +24,9 @@ from opencode_framework.generators.templates import (
     DOCKER_HOST_LINE,
     GRADLE_ENV_COMMENT,
     GRADLE_OPTS_LINE,
+    MODEL_STACK_DEFAULTS,
     SSH_MOUNT_LINE,
+    model_stack_env_lines,
 )
 from opencode_framework.sandbox.compose import ComposeGenerator
 from opencode_framework.sandbox.devcontainer import DevcontainerGenerator
@@ -41,6 +43,10 @@ AVAILABLE_FEATURES: List[Tuple[str, str]] = [
     ("nodejs", "Node.js + npm"),
     ("java", "Java (JDK)"),
     ("ssh", "SSH files from host (~/.ssh file allowlist, mounted read-only)"),
+    (
+        "models",
+        "Model stack in .env (OCF_MAIN_MODEL / OCF_BUILD_MODEL / OCF_SMALL_MODEL)",
+    ),
 ]
 
 JAVA_BUILD_TOOLS = ["maven", "gradle"]
@@ -115,17 +121,23 @@ def prompt_feature_changes(
     current_features: List[str],
     current_java_build_tools: Optional[List[str]] = None,
     current_ssh_files: Optional[List[str]] = None,
+    agent_tool: str = DEFAULT_TOOL,
 ) -> Tuple[List[str], List[str], List[str]]:
     """Show the feature selection menu, pre-filled with the current state.
 
     Enabling Java prompts for Maven/Gradle; enabling ssh prompts for
     the ~/.ssh file allowlist (the confirm line lists a sample of the
-    files found under ~/.ssh).
+    files found under ~/.ssh). The models feature (default-model stack
+    in .env) is only offered for tools whose configuration references
+    the model-stack env vars (``ToolSpec.model_env_stack``) — dsh never
+    sees the prompt.
 
     Args:
         current_features: Currently-enabled feature keys
         current_java_build_tools: Currently enabled Java build tools (for defaults)
         current_ssh_files: Current ssh file allowlist (for defaults)
+        agent_tool: Agent tool name ("opencode" | "qwen" | "dsh"); gates
+            the models feature prompt (hidden for unwired tools)
 
     Returns:
         Tuple of (selected_features, java_build_tools, ssh_files)
@@ -140,10 +152,15 @@ def prompt_feature_changes(
     java_build_tools: List[str] = list(current_java_build_tools or [])
     ssh_files: List[str] = list(current_ssh_files or [])
     ssh_desc_suffix = _ssh_feature_desc_suffix()
+    models_available = get_tool_spec(agent_tool).model_env_stack
 
     for key, desc in AVAILABLE_FEATURES:
         if key == "ssh":
             desc = f"{desc}{ssh_desc_suffix}"
+        if key == "models" and not models_available:
+            # Not wired for this tool (dsh): the .env keys render and
+            # pass through, but nothing consumes them.
+            continue
         if _prompt_single_feature(key, desc, key in current_features):
             selected.append(key)
             if key == "java":
@@ -332,6 +349,7 @@ def _raw_env_value(lines: List[str], key: str) -> Optional[str]:
 def reconcile_env_for_features(
     env_path: Path,
     java_build_tools: List[str],
+    models_enabled: bool,
     ssh_enabled: bool = False,
     agent_tool: str = DEFAULT_TOOL,
 ) -> bool:
@@ -346,6 +364,18 @@ def reconcile_env_for_features(
     to the managed daemonless value; when disabled only lines matching
     the managed value (and its comment) are removed, so custom values
     survive.
+
+    The model-stack keys (``OCF_MAIN_MODEL``, ``OCF_BUILD_MODEL``,
+    ``OCF_SMALL_MODEL``) are always kept PRESENT — an empty value is
+    the feature-off state. They must not be removed even when off:
+    qwen's framework settings.json references the vars and qwen leaves
+    an unset reference as literal text (a broken model name), while an
+    empty value resolves to "" and falls back to the tool's default
+    model. With ``models_enabled`` only empty values are filled with
+    the managed defaults; without it only values equal to the managed
+    defaults are emptied — custom values survive both directions.
+    Missing keys are re-inserted after ``OCF_AGENT_VERSION`` (the
+    whole managed block, comment included, when all three are gone).
 
     ``DOCKER_HOST`` is no longer managed here: the pinned default lives
     in the compose environment block (see ``DOCKER_HOST_ENV_LINE``),
@@ -371,6 +401,8 @@ def reconcile_env_for_features(
         env_path: Path to the config worktree's .env file.
         java_build_tools: Final Java build tool selection
             (e.g., ["maven"], ["gradle"], ["maven", "gradle"]).
+        models_enabled: Final 'models' feature state (required — the
+            caller owns the detection/prompt decision).
         ssh_enabled: Whether the ssh feature is enabled; gates the
             ``OCF_SSH_DIR_PATH`` value.
         agent_tool: Agent tool name ("opencode" | "qwen" | "dsh");
@@ -409,6 +441,7 @@ def reconcile_env_for_features(
 
     out: List[str] = []
     seen = {key: False for key in desired_values}
+    seen_model = {key: False for key in MODEL_STACK_DEFAULTS}
     seen_auth = False
     seen_gradle = False
 
@@ -426,6 +459,35 @@ def reconcile_env_for_features(
                 seen[key_match] = True
                 out.append(f"{key_match}={desired_values[key_match]}")
             continue
+        model_match = next(
+            (
+                key
+                for key in MODEL_STACK_DEFAULTS
+                if line.startswith(f"{key}=") or line.startswith(f"export {key}=")
+            ),
+            None,
+        )
+        if model_match is not None:
+            if not seen_model[model_match]:
+                seen_model[model_match] = True
+                if line.startswith("export "):
+                    value = line[len(f"export {model_match}=") :].strip()
+                else:
+                    value = line[len(f"{model_match}=") :].strip()
+                if models_enabled:
+                    # Fill only empty slots; non-empty values (managed
+                    # or custom) survive untouched.
+                    out.append(
+                        f"{model_match}={value or MODEL_STACK_DEFAULTS[model_match]}"
+                    )
+                elif not value or value == MODEL_STACK_DEFAULTS[model_match]:
+                    # Feature off: empty the managed default, keep the
+                    # key present (empty = off, never absent).
+                    out.append(f"{model_match}=")
+                else:
+                    # Custom value: preserved verbatim (GRADLE_OPTS-style).
+                    out.append(line)
+            continue  # duplicate model-key lines are dropped
         if stub_auth_ref is not None and (
             line.startswith("OCF_GLOBAL_AUTH_PATH=")
             or line.startswith("export OCF_GLOBAL_AUTH_PATH=")
@@ -504,6 +566,21 @@ def reconcile_env_for_features(
             "OCF_SSH_DIR_PATH=",
             [f"OCF_SSH_AGENT_DIR={host_ssh_agent_dir()}"],
         )
+    if not all(seen_model.values()):
+        # Heal deleted model-stack keys: the keys must always exist
+        # (qwen's framework settings reference them; see docstring).
+        # Whole-block deletion heals with the full managed block so
+        # the healed file matches the fresh render; partial heals
+        # insert only the missing keys.
+        if not any(seen_model.values()):
+            block = model_stack_env_lines(models_enabled)
+        else:
+            block = [
+                f"{key}={MODEL_STACK_DEFAULTS[key] if models_enabled else ''}"
+                for key in MODEL_STACK_DEFAULTS
+                if not seen_model[key]
+            ]
+        _insert_after("OCF_AGENT_VERSION=", block)
 
     trailing = "\n" if text.endswith("\n") else ""
     new_text = "\n".join(out) + trailing
@@ -541,8 +618,19 @@ def update_features(
     package set is swapped for the Docker packages. The .env is always
     reconciled (host dotfile mirror paths, managed GRADLE_OPTS lines,
     legacy DOCKER_HOST migration, the v2 auth-stub pin for
-    non-mirroring tools) to match the final feature selection
+    non-mirroring tools, and the 'models' feature's model-stack values)
+    to match the final feature selection
     and current host file state.
+
+    The models feature (default-model stack in .env) has no
+    devcontainer or compose footprint: its state is detected from the
+    .env values (any non-empty ``OCF_MAIN_MODEL``/``OCF_BUILD_MODEL``/
+    ``OCF_SMALL_MODEL`` value means on), prompted only for tools whose
+    configuration wires the vars (``ToolSpec.model_env_stack``; the
+    prompt is hidden for dsh), and reconciled by filling/emptying the
+    values — custom values always survive, missing keys are healed in
+    (empty when off: the keys must always exist, qwen's framework
+    settings reference them).
 
     The ssh feature's state lives in the compose per-file mounts (it
     has no devcontainer footprint): it is detected from
@@ -614,6 +702,20 @@ def update_features(
     if "ssh" not in current_features and (current_ssh_files or legacy_ssh_mount):
         current_features.append("ssh")
 
+    # The models feature has no devcontainer or compose footprint
+    # either: its state lives in the .env values. The three keys are
+    # always present (empty = off); any non-empty value — managed
+    # default or user custom — means the model stack is pinned via env
+    # and the feature is on.
+    env_path = config_dir / ".env"
+    raw_env: Dict[str, Optional[str]] = {}
+    if env_path.is_file():
+        raw_env = dict(dotenv_values(env_path))
+        if "models" not in current_features and any(
+            (raw_env.get(key) or "").strip() for key in MODEL_STACK_DEFAULTS
+        ):
+            current_features.append("models")
+
     if legacy_ssh_mount:
         typer.secho(
             "Note: legacy whole-directory ~/.ssh mount detected; "
@@ -625,7 +727,10 @@ def update_features(
     interactive = is_interactive() and not same
     if interactive:
         new_features, new_java_build_tools, new_ssh_files = prompt_feature_changes(
-            current_features, current_java_build_tools, current_ssh_files
+            current_features,
+            current_java_build_tools,
+            current_ssh_files,
+            agent_tool=agent_tool,
         )
     else:
         new_features = list(current_features)
@@ -719,9 +824,9 @@ def update_features(
     changed = features_changed or legacy_migrated or dc_changed
 
     # Reconcile the feature-dependent .env entries (host dotfile mirror
-    # paths, managed GRADLE_OPTS lines, legacy DOCKER_HOST migration)
-    # even when the selection is unchanged: host files may have appeared
-    # or disappeared since init.
+    # paths, managed GRADLE_OPTS lines, legacy DOCKER_HOST migration,
+    # the model-stack values) even when the selection is unchanged: host
+    # files may have appeared or disappeared since init.
     if "ssh" in new_features and not host_ssh_dir_path(True):
         typer.secho(
             "Warning: ssh feature selected but ~/.ssh does not exist on "
@@ -729,12 +834,11 @@ def update_features(
             "'ocframework reconfigure' after creating it.",
             fg=typer.colors.YELLOW,
         )
-    env_path = config_dir / ".env"
     if env_path.is_file():
         # A v1.x version pin can no longer work: the framework config
         # now targets OpenCode 2, so the harness would build a v1 binary
         # against v2 configuration.
-        agent_version = (dotenv_values(env_path).get("OCF_AGENT_VERSION") or "").strip()
+        agent_version = (raw_env.get("OCF_AGENT_VERSION") or "").strip()
         if agent_version.startswith("1."):
             typer.secho(
                 "Warning: OCF_AGENT_VERSION is pinned to OpenCode 1.x "
@@ -743,9 +847,24 @@ def update_features(
                 "newest v2) or a 2.x.y pin in .env.",
                 fg=typer.colors.YELLOW,
             )
+        if "models" not in new_features:
+            surviving: List[str] = []
+            for key, managed_default in MODEL_STACK_DEFAULTS.items():
+                value = (raw_env.get(key) or "").strip()
+                if value and value != managed_default:
+                    surviving.append(f"{key}={value}")
+            if surviving:
+                typer.secho(
+                    "Note: 'models' feature is off, but custom model-stack "
+                    f"values remain in .env (kept verbatim): {', '.join(surviving)}. "
+                    "Empty or remove them manually to stop pinning models "
+                    "via env.",
+                    fg=typer.colors.YELLOW,
+                )
     if env_path.is_file() and reconcile_env_for_features(
         env_path,
         new_java_build_tools,
+        models_enabled="models" in new_features,
         ssh_enabled="ssh" in new_features,
         agent_tool=agent_tool,
     ):
@@ -757,7 +876,7 @@ def update_features(
     # command works immediately, and a missing directory would let
     # Docker create a root-owned one for the managed compose mount.
     if env_path.is_file():
-        agent_dir_raw = (dotenv_values(env_path).get("OCF_SSH_AGENT_DIR") or "").strip()
+        agent_dir_raw = (raw_env.get("OCF_SSH_AGENT_DIR") or "").strip()
         agent_dir = Path(agent_dir_raw) if agent_dir_raw else host_ssh_agent_dir()
     else:
         agent_dir = host_ssh_agent_dir()

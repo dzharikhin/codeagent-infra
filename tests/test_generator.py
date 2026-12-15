@@ -410,7 +410,10 @@ class TestEnvFileGeneration:
         assert "XDG_CACHE_HOME" in env_content
 
     def test_env_contains_model_vars(self, tmp_path: Path):
-        """Generated .env should contain model configuration vars."""
+        """Generated .env always carries the model-stack keys; with the
+        models feature off (default) the values are empty — the agent's
+        own default model applies (empty = off, the keys are never
+        dropped: qwen's framework settings reference them)."""
         (tmp_path / ".opencode").mkdir()
         ctx = _make_generation_context(tmp_path)
 
@@ -418,9 +421,27 @@ class TestEnvFileGeneration:
         gen.generate(ctx)
 
         env_content = (tmp_path / ".opencode" / ".env").read_text()
-        assert "OCF_MAIN_MODEL" in env_content
-        assert "OCF_BUILD_MODEL" in env_content
-        assert "OCF_SMALL_MODEL" in env_content
+        assert "OCF_MAIN_MODEL=\n" in env_content
+        assert "OCF_BUILD_MODEL=\n" in env_content
+        # the model block is the template's tail; .env carries no
+        # trailing newline (pre-existing template convention)
+        assert env_content.endswith("OCF_SMALL_MODEL=")
+
+    def test_env_model_vars_filled_when_feature_on(self, tmp_path: Path):
+        """The models feature fills the stack with the managed
+        defaults."""
+        (tmp_path / ".opencode").mkdir()
+        ctx = _make_generation_context(tmp_path, optional_features=["models"])
+
+        gen = ConfigFilesGenerator()
+        gen.generate(ctx)
+
+        env_content = (tmp_path / ".opencode" / ".env").read_text()
+        assert "OCF_MAIN_MODEL=anthropic/claude-opus-4-8\n" in env_content
+        assert "OCF_BUILD_MODEL=anthropic/claude-sonnet-4-6\n" in env_content
+        assert env_content.endswith("OCF_SMALL_MODEL=anthropic/claude-haiku-4-6")
+        # the managed comment documents the empty-value semantics
+        assert "'models' feature" in env_content
 
     def test_env_does_not_bake_repo_root_path(self, tmp_path: Path):
         """.env must not bake the repo location; launch derives it per-run."""
@@ -1285,6 +1306,16 @@ class TestHostDotfileMirrorRendering:
     def test_no_m2_settings_mount_without_java(self):
         content = TemplateHandler.render_compose_template("repo", ["python"])
         assert M2_SETTINGS_MOUNT_LINE not in content
+
+    def test_env_model_stack_block_follows_feature_flag(self):
+        content = TemplateHandler.render_env_template(models_enabled=True)
+        assert "OCF_MAIN_MODEL=anthropic/claude-opus-4-8\n" in content
+        assert "OCF_BUILD_MODEL=anthropic/claude-sonnet-4-6\n" in content
+        assert content.endswith("OCF_SMALL_MODEL=anthropic/claude-haiku-4-6")
+        content = TemplateHandler.render_env_template()
+        assert "OCF_MAIN_MODEL=\n" in content
+        assert "OCF_BUILD_MODEL=\n" in content
+        assert content.endswith("OCF_SMALL_MODEL=")
 
     def test_env_renders_mirror_paths_and_gradle(self):
         content = TemplateHandler.render_env_template(

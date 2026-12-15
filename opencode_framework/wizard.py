@@ -110,7 +110,9 @@ def run_wizard(repo_root: Path, agent_tool: str) -> WizardResult:
         type=str,
     )
 
-    optional_features, java_build_tools, ssh_files = prompt_feature_changes([], None)
+    optional_features, java_build_tools, ssh_files = prompt_feature_changes(
+        [], None, agent_tool=spec.name
+    )
 
     port_mappings = prompt_port_mappings()
 
