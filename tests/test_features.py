@@ -1940,7 +1940,7 @@ class TestReconcileAgentInstall:
 
     def test_noop_for_dockerfile_installed_tools(self):
         """qwen/dsh install via Dockerfile snippets: nothing to do."""
-        for tool in ("qwen", "dsh"):
+        for tool in ("qwen", "dsh-freehand"):
             dev = {"features": {}}
             assert (
                 DevcontainerGenerator.reconcile_agent_install(dev, get_tool_spec(tool))
@@ -2290,7 +2290,7 @@ class TestReconcileAuthStub:
         )
         assert "OCF_GLOBAL_AUTH_PATH=/host/auth.json" in env_path.read_text()
 
-    def test_dsh_auth_path_untouched(self, tmp_path: Path, monkeypatch):
+    def test_dsh_freehand_auth_path_untouched(self, tmp_path: Path, monkeypatch):
         """Mirroring tools keep their credentials value."""
         self._hosts(monkeypatch)
         framework = self._seed_framework(tmp_path)
@@ -2299,7 +2299,7 @@ class TestReconcileAuthStub:
         )
 
         features.reconcile_env_for_features(
-            env_path, [], models_enabled=False, agent_tool="dsh"
+            env_path, [], models_enabled=False, agent_tool="dsh-freehand"
         )
         assert (
             "OCF_GLOBAL_AUTH_PATH=/home/alice/.dsh/.credentials.yaml"
@@ -3086,8 +3086,8 @@ class TestModelsFeaturePromptGating:
         features.prompt_feature_changes([], agent_tool="qwen")
         assert "models" in self.asked
 
-    def test_hidden_for_dsh(self):
-        selected, _, _ = features.prompt_feature_changes([], agent_tool="dsh")
+    def test_hidden_for_dsh_freehand(self):
+        selected, _, _ = features.prompt_feature_changes([], agent_tool="dsh-freehand")
         assert "models" not in self.asked
         assert "models" not in selected
 

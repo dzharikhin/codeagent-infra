@@ -1,5 +1,6 @@
 """CLI entrypoint for ocframework."""
 
+import io
 import json
 import os
 import re
@@ -8,6 +9,8 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime
 from pathlib import Path
 from typing import IO, Any, Dict, List, NoReturn, Optional, Tuple
@@ -29,7 +32,7 @@ from opencode_framework.agent.layers import (
 )
 from opencode_framework.agent.registry import (
     DEFAULT_TOOL,
-    DSH_TOOL_SPEC,
+    DSH_FREEHAND_TOOL_SPEC,
     OPENCODE_TOOL_SPEC,
     QWEN_TOOL_SPEC,
     SUPPORTED_TOOLS,
@@ -49,6 +52,11 @@ from opencode_framework.agent.template import (
     read_template_lock,
     sync,
     template_staleness,
+)
+from opencode_framework.agent.tool_source import (
+    resolve_source,
+    tool_source_env_name,
+    update_source,
 )
 from opencode_framework.config import discover_global_settings, host_ssh_dir_path
 from opencode_framework.exceptions import PortAllocationError
@@ -140,19 +148,19 @@ def _print_version_info() -> None:
         expected_qwen_path = expected_global_path(QWEN_TOOL_SPEC)
         typer.echo(f"expected qwen global settings path: {expected_qwen_path}")
 
-    dsh_layer = discover_global_layer(DSH_TOOL_SPEC)
-    typer.echo(f"dsh global settings found: {dsh_layer.global_found}")
+    dsh_layer = discover_global_layer(DSH_FREEHAND_TOOL_SPEC)
+    typer.echo(f"dsh-freehand global settings found: {dsh_layer.global_found}")
     if dsh_layer.global_found:
-        typer.echo(f"dsh global settings path: {dsh_layer.global_path}")
+        typer.echo(f"dsh-freehand global settings path: {dsh_layer.global_path}")
     else:
-        expected_dsh_path = expected_global_path(DSH_TOOL_SPEC)
-        typer.echo(f"expected dsh global settings path: {expected_dsh_path}")
-    typer.echo(f"dsh credentials found: {dsh_layer.auth_found}")
+        expected_dsh_path = expected_global_path(DSH_FREEHAND_TOOL_SPEC)
+        typer.echo(f"expected dsh-freehand global settings path: {expected_dsh_path}")
+    typer.echo(f"dsh-freehand credentials found: {dsh_layer.auth_found}")
     if dsh_layer.auth_found:
-        typer.echo(f"dsh credentials path: {dsh_layer.auth_path}")
+        typer.echo(f"dsh-freehand credentials path: {dsh_layer.auth_path}")
     else:
-        expected_dsh_auth = expected_global_auth_path(DSH_TOOL_SPEC)
-        typer.echo(f"expected dsh credentials path: {expected_dsh_auth}")
+        expected_dsh_auth = expected_global_auth_path(DSH_FREEHAND_TOOL_SPEC)
+        typer.echo(f"expected dsh-freehand credentials path: {expected_dsh_auth}")
 
 
 def _peek_env_agent_tool(
@@ -330,7 +338,8 @@ def _select_launch_target(
                 err=True,
             )
             typer.secho(
-                "Remediation: pass --tool (opencode | qwen | dsh) to choose one.",
+                "Remediation: pass --tool (opencode | qwen | dsh-freehand) "
+                "to choose one.",
                 fg=typer.colors.YELLOW,
                 err=True,
             )
@@ -406,20 +415,24 @@ def _select_launch_target(
 def _materialize_project_layer(spec: ToolSpec, config_dir: Path) -> None:
     """Materialize the project template into a freshly generated worktree.
 
-    Silent no-op when the tool ships no project template or the
-    framework repo is unknown; otherwise prints the per-file outcome.
-    Missing template files are written (only-if-missing); existing
-    files are never touched. The lock is written when the worktree
-    matches the current template exactly.
+    Silent no-op when the tool ships no project template or the source
+    repo is unknown; otherwise prints the per-file outcome. Missing
+    template files are written (only-if-missing); existing files are
+    never touched. The lock is written when the worktree matches the
+    current template exactly.
 
     Args:
         spec: ToolSpec of the tool being initialized.
         config_dir: Freshly generated config worktree directory.
+
+    Raises:
+        typer.Exit: When an external tool's source cannot be resolved
+            (init must produce a complete harness).
     """
-    framework_repo = _framework_repo_path()
-    if framework_repo is None or not has_project_template(framework_repo, spec):
+    source_repo = _require_template_source(spec, allow_clone=True, command="init")
+    if source_repo is None:
         return
-    report = materialize(framework_repo, spec, config_dir)
+    report = materialize(source_repo, spec, config_dir)
     typer.echo(f"Project template for {spec.name}:")
     _echo_sync_report(report)
     if any(
@@ -493,6 +506,185 @@ def _framework_repo_path() -> Optional[Path]:
     return Path(repo) if repo else None
 
 
+def _template_source_repo(
+    spec: ToolSpec,
+    allow_clone: bool = True,
+) -> Tuple[Optional[Path], List[str]]:
+    """Resolve the repository a tool's project template comes from.
+
+    Builtin profiles use the framework repo; external flavors resolve
+    their tool-repo clone (env override → managed clone → auto-clone
+    when ``allow_clone``, which only init/reconfigure pass).
+
+    Args:
+        spec: ToolSpec of the selected tool.
+        allow_clone: Auto-clone a missing managed clone (network!).
+
+    Returns:
+        (source repo path or None, notes to surface as warnings).
+    """
+    if spec.content_source is None:
+        return _framework_repo_path(), []
+    return resolve_source(spec, allow_clone=allow_clone)
+
+
+def _echo_source_notes(notes: List[str]) -> None:
+    """Surface tool-source notes as YELLOW warnings."""
+    for note in notes:
+        typer.secho(f"Warning: {note}", fg=typer.colors.YELLOW, err=True)
+
+
+def _require_template_source(
+    spec: ToolSpec,
+    allow_clone: bool,
+    command: str,
+) -> Optional[Path]:
+    """Resolve the template source or exit with a hard error.
+
+    Builtin profiles keep the legacy fail-soft contract: an unknown
+    framework repo (or a tool without a template) is a silent no-op —
+    the framework repo is ambient state, not something the harness
+    owns. External flavors are strict: their project layer is
+    mandatory, so an unresolvable tool source is a hard error with a
+    remediation.
+
+    Args:
+        spec: ToolSpec of the selected tool.
+        allow_clone: Auto-clone a missing managed clone.
+        command: Command name for the remediation text.
+
+    Returns:
+        Source repository path, or None when the tool ships no
+        template from this source (the caller treats that as a no-op).
+
+    Raises:
+        typer.Exit: When an external tool's source cannot be resolved.
+    """
+    if spec.content_source is None:
+        framework_repo = _framework_repo_path()
+        if framework_repo is None:
+            return None
+        if not has_project_template(framework_repo, spec):
+            return None
+        return framework_repo
+    source_repo, notes = _template_source_repo(spec, allow_clone=allow_clone)
+    if source_repo is None:
+        for note in notes:
+            typer.secho(f"Error: {note}", fg=typer.colors.RED, err=True)
+        typer.secho(
+            "Remediation: clone the tool repository (or point "
+            f"{tool_source_env_name(spec.name)} at an existing clone) and "
+            f"re-run 'ocframework {command}'.",
+            fg=typer.colors.YELLOW,
+            err=True,
+        )
+        raise typer.Exit(1)
+    _echo_source_notes(notes)
+    if not has_project_template(source_repo, spec):
+        return None
+    return source_repo
+
+
+def _sandbox_drift_files(
+    config_dir: Path,
+    spec: ToolSpec,
+    repo_root: Path,
+) -> List[str]:
+    """List harness files a reconcile would change (shadow run).
+
+    Runs the same non-interactive reconcile ``reconfigure --same``
+    takes (features detected from the files themselves, no prompts) on
+    a temporary copy of docker-compose.yaml, devcontainer.json and
+    .env, then reports which files ended up differing. User edits
+    survive reconciliation by design, so they never light up — only
+    what ``reconfigure`` would actually change does. The daemon mode
+    for the shadow is detected from the compose security block (no
+    daemon probing in a read-only command).
+
+    Args:
+        config_dir: Selected config worktree directory.
+        spec: ToolSpec of the selected tool.
+        repo_root: Project repository root.
+
+    Returns:
+        Names of managed files that would change; empty when the
+        harness is reconcile-clean.
+    """
+    managed = ("docker-compose.yaml", "devcontainer.json", ".env")
+    present = [name for name in managed if (config_dir / name).is_file()]
+    if not present:
+        return []
+    try:
+        compose_text = (config_dir / "docker-compose.yaml").read_text()
+    except OSError:
+        compose_text = ""
+    docker_caps = "      - SYS_ADMIN" in compose_text
+    with tempfile.TemporaryDirectory() as tmp:
+        shadow = Path(tmp) / config_dir.name
+        shadow.mkdir()
+        for name in present:
+            shutil.copy(config_dir / name, shadow / name)
+        # update_features is the full reconcile (devcontainer, compose,
+        # .env); on the shadow copy its console output is meaningless,
+        # so both streams are captured and dropped.
+        captured_out = io.StringIO()
+        captured_err = io.StringIO()
+        with redirect_stdout(captured_out), redirect_stderr(captured_err):
+            update_features(
+                shadow,
+                repo_root.name,
+                spec.name,
+                docker_caps=docker_caps,
+                same=True,
+            )
+        return [
+            name
+            for name in present
+            if (shadow / name).read_text() != (config_dir / name).read_text()
+        ]
+
+
+def _echo_template_drift(config_dir: Path, spec: ToolSpec) -> None:
+    """Preview the project-template merge read-only (diff section).
+
+    The same three-way merge ``reconfigure`` would apply (current
+    template vs the locked template commit vs the config worktree),
+    per-file; nothing is written. The source repo is resolved without
+    cloning: a missing external source downgrades the section to a
+    note instead of an error (diff is read-only).
+    """
+    source_repo, notes = _template_source_repo(spec, allow_clone=False)
+    if source_repo is None:
+        _echo_source_notes(notes)
+        typer.echo(
+            f"Tool '{spec.name}' source unavailable; template drift "
+            "not computed (reconfigure resolves it)."
+        )
+        return
+    if not has_project_template(source_repo, spec):
+        typer.echo(f"Tool '{spec.name}' ships no project template; nothing to diff.")
+        return
+    _echo_source_notes(notes)
+    report = sync(source_repo, spec, config_dir, apply=False)
+    typer.echo(f"Project template drift for {spec.config_dirname}/ (read-only):")
+    _echo_sync_report(report)
+
+
+def _echo_sandbox_drift(config_dir: Path, spec: ToolSpec, repo_root: Path) -> None:
+    """Preview the sandbox-harness reconcile drift (diff section)."""
+    drift_files = _sandbox_drift_files(config_dir, spec, repo_root)
+    typer.echo(f"Sandbox harness drift for {spec.config_dirname}/ (read-only):")
+    if not drift_files:
+        typer.echo("  up to date — 'ocframework reconfigure' would change nothing.")
+        return
+    for name in drift_files:
+        typer.secho(
+            f"  {name}: would change on 'ocframework reconfigure' "
+            "(managed lines refreshed; your edits survive)",
+            fg=typer.colors.YELLOW,
+        )
+
+
 def _echo_sync_report(report: SyncReport) -> None:
     """Print one template sync/drift report to the console.
 
@@ -521,20 +713,33 @@ def _echo_sync_report(report: SyncReport) -> None:
 def _sync_project_layer(config_dir: Path, spec: ToolSpec) -> None:
     """Merge the current project template into a config worktree.
 
-    Silent no-op when the tool ships no project template or the
-    framework repo is unknown; otherwise prints the per-file outcome
-    and a commit hint when content changed. Never commits: the user
-    reviews and commits the worktree changes themselves.
+    Silent no-op when the tool ships no project template or the source
+    repo is unknown; otherwise prints the per-file outcome and a
+    commit hint when content changed. Never commits: the user reviews
+    and commits the worktree changes themselves. External tools fetch
+    their framework-managed source clone first (an override source is
+    read-only and never fetched).
 
     Args:
         config_dir: Selected config worktree directory.
         spec: ToolSpec of the selected tool.
+
+    Raises:
+        typer.Exit: When an external tool's source cannot be resolved
+            (reconfigure is the update path and must fail loudly).
     """
-    framework_repo = _framework_repo_path()
-    if framework_repo is None or not has_project_template(framework_repo, spec):
+    if spec.content_source is not None:
+        new_head, notes = update_source(spec)
+        _echo_source_notes(notes)
+        if new_head is not None:
+            typer.echo(f"Updated the {spec.name} tool source to {new_head[:12]}.")
+    source_repo = _require_template_source(
+        spec, allow_clone=True, command="reconfigure"
+    )
+    if source_repo is None:
         return
     typer.echo(f"Syncing project template into {spec.config_dirname}/...")
-    report = sync(framework_repo, spec, config_dir, apply=True)
+    report = sync(source_repo, spec, config_dir, apply=True)
     typer.echo(f"Project template for {spec.name}:")
     _echo_sync_report(report)
     if report.changed:
@@ -548,9 +753,11 @@ def _sync_project_layer(config_dir: Path, spec: ToolSpec) -> None:
 def _validate_project_layer(config_dir: Path, spec: ToolSpec) -> None:
     """Refuse to launch when the mandatory project layer is missing.
 
-    Applies only when the tool ships a project template; a harness
-    initialized before the template mechanism exists draws a
-    reconfigure remediation instead of launching without the layer.
+    Builtin profiles apply the check when their framework template is
+    known to exist; external flavors always apply it (the spec itself
+    declares the content). A harness initialized before the template
+    mechanism exists draws a reconfigure remediation instead of
+    launching without the layer.
 
     Args:
         config_dir: Selected config worktree directory.
@@ -559,9 +766,10 @@ def _validate_project_layer(config_dir: Path, spec: ToolSpec) -> None:
     Raises:
         typer.Exit: When the project layer lock is absent.
     """
-    framework_repo = _framework_repo_path()
-    if framework_repo is None or not has_project_template(framework_repo, spec):
-        return
+    if spec.content_source is None:
+        framework_repo = _framework_repo_path()
+        if framework_repo is None or not has_project_template(framework_repo, spec):
+            return
     if read_template_lock(config_dir) is not None:
         return
     typer.secho(
@@ -580,27 +788,30 @@ def _validate_project_layer(config_dir: Path, spec: ToolSpec) -> None:
 
 
 def _warn_stale_project_template(config_dir: Path, spec: ToolSpec) -> None:
-    """Warn when the framework's template moved past the project lock.
+    """Warn when the source's template moved past the project lock.
 
     Purely informational (fail-open, YELLOW): merging is the user's
     call and ``reconfigure`` performs it. Silent when the tool ships no
-    template, the framework repo is unknown, the lock is missing or
+    template, the source repo is unavailable (launch never clones; a
+    missing source draws its own note), the lock is missing or
     undecodable (the mandatory-layer validation owns that hard error),
     or the template content is identical at the locked and current
-    commits (framework commits outside the template tree do not count).
+    commits (source commits outside the template paths do not count).
 
     Args:
         config_dir: Selected config worktree directory.
         spec: ToolSpec of the selected tool.
     """
-    framework_repo = _framework_repo_path()
-    if framework_repo is None or not has_project_template(framework_repo, spec):
+    source_repo, notes = _template_source_repo(spec, allow_clone=False)
+    if source_repo is None:
+        _echo_source_notes(notes)
         return
-    staleness = template_staleness(framework_repo, spec, config_dir)
+    _echo_source_notes(notes)
+    staleness = template_staleness(source_repo, spec, config_dir)
     if staleness is None:
         return
     typer.secho(
-        f"Warning: framework templates for {spec.name} differ from the "
+        f"Warning: project templates for {spec.name} differ from the "
         f"locked version ({staleness.locked_commit[:12]}): "
         + ", ".join(staleness.changed_files),
         fg=typer.colors.YELLOW,
@@ -665,7 +876,8 @@ def init(
         None,
         "--tool",
         help=(
-            "Agent CLI tool to configure (opencode | qwen | dsh); prompted when omitted"
+            "Agent CLI tool to configure (opencode | qwen | dsh-freehand); "
+            "prompted when omitted"
         ),
     ),
 ) -> None:
@@ -679,7 +891,7 @@ def init(
 
     if tool is None:
         tool = typer.prompt(
-            "\nAgent CLI tool (opencode | qwen | dsh)",
+            "\nAgent CLI tool (opencode | qwen | dsh-freehand)",
             default=DEFAULT_TOOL,
             type=str,
         )
@@ -857,7 +1069,7 @@ def _per_tool_image_tag(repo_name: str, agent_tool: str) -> str:
 
     Args:
         repo_name: Repository directory name.
-        agent_tool: Agent tool name ("opencode" | "qwen" | "dsh").
+        agent_tool: Agent tool name ("opencode" | "qwen" | "dsh-freehand").
 
     Returns:
         Image tag such as ``ocf-my-repo-opencode:latest``.
@@ -1313,7 +1525,7 @@ def _build_image(
         config_dir: Agent tool's config worktree directory.
         repo_root: Repository root (workspace folder).
         subprocess_env: Environment variables for subprocess.
-        agent_tool: Agent tool name ("opencode" | "qwen" | "dsh").
+        agent_tool: Agent tool name ("opencode" | "qwen" | "dsh-freehand").
 
     Returns:
         The per-tool image tag (persisted as OCF_IMAGE_ID).
@@ -2049,7 +2261,8 @@ def launch(
         None,
         "--tool",
         help=(
-            "Agent tool to launch (opencode | qwen | dsh); auto-detected when omitted"
+            "Agent tool to launch (opencode | qwen | dsh-freehand); "
+            "auto-detected when omitted"
         ),
     ),
     force: bool = typer.Option(
@@ -2600,7 +2813,7 @@ def _echo_usage_commands(
     ``--allow-dirty`` is passed (fail-open: a git failure prints nothing).
 
     Args:
-        agent_tool: Agent tool name ("opencode" | "qwen" | "dsh").
+        agent_tool: Agent tool name ("opencode" | "qwen" | "dsh-freehand").
         config_dir: Config worktree directory, when known.
         env: Launch environment consulted for the ``OCF_SSH_AGENT_DIR``
             override; None resolves from the process environment.
@@ -2684,7 +2897,7 @@ def reconfigure(
         None,
         "--tool",
         help=(
-            "Agent CLI tool to configure (opencode | qwen | dsh); "
+            "Agent CLI tool to configure (opencode | qwen | dsh-freehand); "
             "auto-detected when omitted"
         ),
     ),
@@ -2877,17 +3090,30 @@ def diff(
         None,
         "--tool",
         help=(
-            "Agent CLI tool to inspect (opencode | qwen | dsh); "
+            "Agent CLI tool to inspect (opencode | qwen | dsh-freehand); "
             "auto-detected when omitted"
         ),
     ),
 ) -> None:
-    """Preview project-template drift without applying it.
+    """Preview project drift without applying anything (read-only).
 
-    Computes the same three-way merge 'ocframework reconfigure' would
-    apply (current template vs the locked template commit vs the
-    config worktree) and prints the per-file outcome. Nothing is
-    written: worktree files and the template lock stay untouched.
+    Two sections, matching the two update models that live in the
+    harness directory:
+
+    - Project template drift: the same three-way merge 'ocframework
+      reconfigure' would apply (current template vs the locked
+      template commit vs the config worktree), per file. The source is
+      the framework repo for builtin profiles (opencode, qwen) or the
+      tool-repo clone for external flavors (dsh-freehand); it is
+      resolved locally — diff never clones.
+    - Sandbox harness drift: a shadow run of the non-interactive
+      reconcile over docker-compose.yaml, devcontainer.json and .env;
+      reports which files 'ocframework reconfigure' would change. User
+      edits survive reconciliation, so only real managed-line drift
+      lights up.
+
+    Nothing is written: worktree files, the template lock and the
+    harness files stay untouched.
     """
     cwd = Path.cwd()
 
@@ -2911,14 +3137,8 @@ def diff(
 
     config_dir, spec = _select_launch_target(repo_root, tool, None, None, same=True)
 
-    framework_repo = _framework_repo_path()
-    if framework_repo is None or not has_project_template(framework_repo, spec):
-        typer.echo(f"Tool '{spec.name}' ships no project template; nothing to diff.")
-        return
-
-    report = sync(framework_repo, spec, config_dir, apply=False)
-    typer.echo(f"Project template drift for {spec.config_dirname}/ (read-only):")
-    _echo_sync_report(report)
+    _echo_template_drift(config_dir, spec)
+    _echo_sandbox_drift(config_dir, spec, repo_root)
 
 
 if __name__ == "__main__":

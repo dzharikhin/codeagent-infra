@@ -33,7 +33,12 @@ Tool-agnostic isolation around the project: devcontainer image build, Docker Com
 
 ### Part 2: Agent Tool Integration
 
-Integration of agent tools (opencode, qwen, dsh) and their layered configuration. A project may host several harnesses side by side — one per tool — each isolated and independent: its own config worktree, `.env`, container, volumes, and image tag. This part absorbs the tools' configuration complexity:
+Integration of agent tools (opencode, qwen, dsh-freehand) and their layered
+configuration. Two integration models: **profiles** (opencode, qwen — vanilla
+tool + sandbox contract, template shipped by the framework) and **flavors**
+(dsh-freehand — a standalone tool repository; its project layer is
+materialized into the config worktree from a local clone of the tool repo,
+never a copy of the whole repository). A project may host several harnesses side by side — one per tool — each isolated and independent: its own config worktree, `.env`, container, volumes, and image tag. This part absorbs the tools' configuration complexity:
 
 effective config = global < project (mandatory) < env < CLI args
 
@@ -90,7 +95,7 @@ A snippet library showing how to configure a tool properly. Split into:
 - common - tool-agnostic concepts: agents, commands, skills, MCP examples
 - tool-specific - how to make something work in the specific tool
 
-Content lives at `framework-nuts-and-bolts/{common,opencode,qwen,dsh}/`. Delivery is tool-conditional: `common/` plus the active tool's folder are mounted read-only into `.opencode/framework-nuts-and-bolts/`. The library is a reference, not a native discovery path — contents are copied or adapted into the project layer.
+Content lives at `framework-nuts-and-bolts/{common,opencode,qwen}/`. Delivery is tool-conditional: `common/` plus the active profile's folder are mounted read-only into `.opencode/framework-nuts-and-bolts/`; external flavors mount nothing (self-contained content). The library is a reference, not a native discovery path — contents are copied or adapted into the project layer.
 
 ## Usage Concept
 
@@ -120,7 +125,8 @@ Content lives at `framework-nuts-and-bolts/{common,opencode,qwen,dsh}/`. Deliver
 - Each `init --tool <name>` creates one independent harness with fully isolated configuration: per-tool config worktree (`.opencode/`, `.qwen/`, `.dsh/`), `.env`, container, named volumes, and image tag. Adding another tool is a second `init --tool`; existing harnesses are never touched
 - Config branches are per-tool and marked: `codeagent-<user>-<tool>` (e.g. `codeagent-alice-opencode`, `codeagent-alice-qwen`, `codeagent-alice-dsh`) — git refuses to check out one branch in two worktrees
 - `launch` auto-detects configured harnesses: a single valid config launches directly; several valid configs prompt for a choice (interactive TTY) or fail with a `--tool` remediation (non-interactive)
-- The agent tool is configurable via a ToolSpec registry (opencode, qwen, dsh), persisted per harness as `OCF_AGENT_TOOL`
+- The agent tool is configurable via a ToolSpec registry (opencode, qwen,
+dsh-freehand), persisted per harness as `OCF_AGENT_TOOL`
 - The sandbox (Part 1) is tool-agnostic and usable without an agent
 - Config precedence: global < project < env < CLI args; the framework materializes the project layer from its template and merges template updates on `reconfigure`, the agent tool computes the effective configuration
 - Project-local root is `.opencode/`
@@ -131,7 +137,9 @@ Content lives at `framework-nuts-and-bolts/{common,opencode,qwen,dsh}/`. Deliver
 
 ## Success Criteria
 
-- `init` works in a supported Git repo for every tool (`--tool opencode|qwen|dsh`) and produces `.opencode/` (plus `.qwen/` for qwen, `.dsh/` for dsh)
+- `init` works in a supported Git repo for every tool
+(`--tool opencode|qwen|dsh-freehand`) and produces `.opencode/` (plus
+`.qwen/` for qwen, `.dsh/` for dsh-freehand)
 - Generated config is sufficient to launch the container with the selected agent on board
 - The agent starts automatically from the generated setup
 - Project config can be versioned independently from the main project branch, or deliberately committed as team-shared config

@@ -13,7 +13,7 @@ from opencode_framework.agent.layers import (
     expected_global_env_path,
 )
 from opencode_framework.agent.registry import (
-    DSH_TOOL_SPEC,
+    DSH_FREEHAND_TOOL_SPEC,
     OPENCODE_TOOL_SPEC,
     QWEN_TOOL_SPEC,
 )
@@ -140,7 +140,7 @@ class TestExpectedGlobalAuthPath:
 
     def test_dsh_resolves_under_home(self, tmp_path):
         path = expected_global_auth_path(
-            DSH_TOOL_SPEC,
+            DSH_FREEHAND_TOOL_SPEC,
             data_home=tmp_path / "unused-data",
             home=tmp_path,
         )
@@ -169,14 +169,14 @@ class TestDiscoverGlobalLayerDsh:
         home_patch.write_text("{}")
         credentials.write_text("{}")
 
-        layer = discover_global_layer(DSH_TOOL_SPEC, home=home)
+        layer = discover_global_layer(DSH_FREEHAND_TOOL_SPEC, home=home)
         assert layer.global_found is True
         assert layer.global_path == str(home_patch)
         assert layer.auth_found is True
         assert layer.auth_path == str(credentials)
 
     def test_missing_paths_reported_not_found(self, tmp_path):
-        layer = discover_global_layer(DSH_TOOL_SPEC, home=tmp_path / "empty")
+        layer = discover_global_layer(DSH_FREEHAND_TOOL_SPEC, home=tmp_path / "empty")
         assert layer.global_found is False
         assert layer.global_path is None
         assert layer.auth_found is False
@@ -188,14 +188,14 @@ class TestDiscoverGlobalLayerDsh:
         home_patch.parent.mkdir(parents=True)
         home_patch.write_text("{}")
 
-        layer = discover_global_layer(DSH_TOOL_SPEC, home=home)
+        layer = discover_global_layer(DSH_FREEHAND_TOOL_SPEC, home=home)
         assert layer.global_found is True
         assert layer.auth_found is False
         assert layer.auth_path is None
 
     def test_stub_path_derived_from_framework_repo(self, tmp_path):
         layer = discover_global_layer(
-            DSH_TOOL_SPEC,
+            DSH_FREEHAND_TOOL_SPEC,
             home=tmp_path,
             framework_repo_path=str(tmp_path),
         )

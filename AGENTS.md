@@ -31,10 +31,11 @@ opencode_framework/
 ├── __init__.py          # Package init, version
 ├── __main__.py          # Entry point for python -m
 ├── agent/               # PART 2: agent tool integration
-│   ├── registry.py      # ToolSpec registry (opencode | qwen | dsh)
+│   ├── registry.py      # ToolSpec registry (opencode | qwen | dsh-freehand)
 │   ├── discovery.py     # Config directory discovery + OCF_AGENT_TOOL cross-check
 │   ├── layers.py        # .env tool sections, global-layer stub fallbacks
-│   └── template.py      # Project-template sync: materialize/drift/three-way merge
+│   ├── template.py      # Source-agnostic project-template sync: materialize/drift/three-way merge
+│   └── tool_source.py   # External tool-repo source resolution (override/managed clone/autoclone) + fetch
 ├── sandbox/             # PART 1: tool-agnostic sandbox
 │   ├── devcontainer.py  # devcontainer.json + Dockerfile image build
 │   ├── compose.py       # docker-compose generation + reconciliation
@@ -97,9 +98,13 @@ raise ValidationError(
 All commands require a valid framework repository (installed via
 `pipx install -e <path>`).
 
-- `ocframework init [--tool opencode|qwen|dsh] [--force]` — initialize a
-  harness in a Git repo. Fails unless: framework installed editable from a
-  valid clone, cwd is the Git repo root, repo not bare, no staged changes.
+- `ocframework init [--tool opencode|qwen|dsh-freehand] [--force]` —
+  initialize a harness in a Git repo. Fails unless: framework installed
+  editable from a valid clone, cwd is the Git repo root, repo not bare,
+  no staged changes. External tools (dsh-freehand) resolve their
+  source first: `OCF_<TOOL>_SOURCE` override → `$OCF_TOOLS_DIR/<tool>`
+  managed clone → auto-clone from the spec's git spec (see
+  Project Template Layering); an unresolvable source is a hard error.
 - `ocframework launch [--tool <t>] [--acp <postfix>] [--allow-dirty]
   [--docker-context <c>]` — launch the container with the configured agent.
   `--acp` is stdio JSON-RPC mode for editors (postfix appended to the
@@ -111,11 +116,12 @@ All commands require a valid framework repository (installed via
   excluded, fail-open on git errors) is a hard error unless `--allow-dirty`.
   A bare interactive opencode launch appends `--standalone` (v2: a private
   server that dies with the client; `ToolSpec.tui_args`, skipped when the
-  user passes args after `--`). dsh's ACP mode runs the root router:
-  `dsh --profile ocf-dsh --patch .dsh/root.patch.yml` (the acp-sandbox
-  router spawns one child dsh per editor session; per-postfix volume
-  names give every container its own `DSH_HOME`, so concurrent roots
-  never collide on session profiles).
+  user passes args after `--`). dsh-freehand's ACP mode runs the root
+  router: `dsh acp --patch .dsh/root.patch.yml` — the project-layer
+  root.patch.yml disables the stock bridge row and mounts the acp-sandbox
+  router from the materialized tool content (one child dsh per editor
+  session, each with its own `DSH_HOME` under `.dsh/state/` on the
+  project mount, so concurrent roots never collide on session profiles).
 - `ocframework reconfigure [--tool <t>] [--same]` — reconcile features/env
   (host mirror paths, `GRADLE_OPTS`, the v2 auth-stub pin, the `models`
   feature's model-stack values), sync the project template into the
@@ -131,16 +137,27 @@ All commands require a valid framework repository (installed via
   missing; runtime-only changes — ports, `.env`, compose — keep the image,
   decision in `_image_rebuild_reason`), update the cache on rebuild,
   best-effort remove the existing container; never starts containers.
-  Prompts are interactive-TTY only; `--same` forces non-interactive.
+  External tools fetch their framework-managed source clone first
+  (`git pull --ff-only`; an override source is read-only, never
+  fetched). Prompts are interactive-TTY only; `--same` forces
+  non-interactive.
   Upstream drift (newer base image, agent `latest` release) is not
   detected — `launch --force` forces a fresh build.
-- `ocframework diff [--tool <t>]` — preview the project-template merge
-  read-only (per-file outcomes; nothing is written). `launch` warns
-  (YELLOW) when the framework's template for the tool differs from the
+- `ocframework diff [--tool <t>]` — preview drift read-only in two
+  sections: the project-template merge (per-file outcomes, against the
+  template's source repo — framework repo for profiles, tool-repo clone
+  for flavors; resolved locally, never cloned) and the sandbox harness
+  drift (a shadow run of the non-interactive reconcile over
+  docker-compose.yaml/devcontainer.json/.env in a temp copy — reports
+  which files reconfigure would change; user edits survive
+  reconciliation, so they never light up). Nothing is written: worktree
+  files, the lock and the harness files stay untouched. `launch` warns
+  (YELLOW) when the source's template for the tool differs from the
   locked template commit — a commit-level `git diff <lock> <head> --
-  <template prefix>`, so framework commits outside the template tree
-  stay silent; the missing-lock hard error comes earlier, from the
-  mandatory-layer validation.
+  <template paths>`, so source commits outside the template paths stay
+  silent; the missing-lock hard error comes earlier, from the
+  mandatory-layer validation. An external tool whose source is not
+  resolvable locally draws a YELLOW note (launch never clones).
 - `ocframework --version` — version and configuration status.
 
 Multiple harnesses coexist — one per tool (`.opencode/`, `.qwen/`, `.dsh/`),
@@ -176,33 +193,79 @@ starts without rebuilds, persistent dependency caches via named volumes.
    (`{{AGENT_FEATURE}}`, `{{AGENT_INSTALL}}`, `{{AGENT_ENV}}`,
    `{{AGENT_MOUNTS}}`, `{{SERVICE_NAME}}`/`{{ENTRYPOINT}}`, build args).
 2. **Agent integration** (`opencode_framework/agent/`) — `registry.py`
-   holds one ToolSpec per tool (opencode, qwen, dsh); `layers.py` wires the
-   config layers global < project (+ env, CLI args); `template.py` is the
-   project-template sync engine (three-way merge, user wins conflicts).
+   holds one ToolSpec per tool (opencode, qwen, dsh-freehand); `layers.py`
+   wires the config layers global < project (+ env, CLI args);
+   `template.py` is the source-agnostic project-template sync engine
+   (three-way merge, user wins conflicts); `tool_source.py` resolves and
+   updates external tool-repo clones.
 3. **Nuts-and-bolts** (repo content
-   `framework-nuts-and-bolts/{common,opencode,qwen,dsh}/`) — snippet
-   library; `common/` + the active tool's folder are mounted read-only into
-   the config dir.
+   `framework-nuts-and-bolts/{common,opencode,qwen}/`) — snippet
+   library; `common/` + the active profile's folder are mounted
+   read-only into the config dir (external flavors mount nothing —
+   their content is self-contained).
 
 See [vision.md](vision.md).
 
 ### Project Template Layering
 
-There is no framework config layer at runtime: `framework-config/<tool>/`
-holds (a) `project-template/` — the default project-layer content,
-materialized into the config worktree at `init` (only-if-missing) and
-three-way merged by `reconfigure` against the locked template commit, and
-(b) global-layer stubs (auth). Layers: **global** (host, read-only
-mounts) < **project** (the config worktree, mandatory — launch refuses a
-harness without `.ocf-template.lock`) < dsh's native **session** layer
-(per-session profiles under the `DSH_HOME` volume). The lock file
-`.ocf-template.lock` stores one `framework_commit` SHA; base content is
-reconstructed via `git show` from the framework repo, a lost SHA degrades
-to additive-only merging. Conflicts resolve to the user's version and are
-reported — the framework never commits (it prints a suggested commit
-command after a sync). `ocframework diff` previews the merge read-only;
-`launch` warns (YELLOW) when the template content differs between the
-locked and current framework commits.
+There is no framework config layer at runtime. The project layer is
+mandatory (launch refuses a harness without `.ocf-template.lock`) and
+comes in two models, selected per tool by `ToolSpec.content_source`:
+
+- **Profiles** (opencode, qwen) — vanilla tool + sandbox contract:
+  `content_source=None`, the framework repo's
+  `framework-config/<tool>/project-template/` is the source. Template
+  content moves with framework releases.
+- **Flavors** (dsh-freehand) — standalone products in their own tool
+  repositories: `content_source=ExternalContent(git_spec, paths,
+  gitignore_extra)`. The project layer is materialized from a local
+  clone of the tool repo by the declared path list (the repo's README
+  and runtime state stay out); integrating a new external tool is
+  development (a new ToolSpec with hardcoded knowledge), not
+  configuration. The tool repo is usable standalone outside ocframework.
+
+Source resolution (`agent/tool_source.py`, host-side process env only —
+the container never sees the source, the content lives in the worktree):
+`OCF_<TOOL>_SOURCE` (e.g. `OCF_DSH_FREEHAND_SOURCE`) — a per-tool
+override pointing at an existing repository, read-only for the framework
+(the dev case: the developer's working clone; never fetched, never
+reset) → `$OCF_TOOLS_DIR/<tool>` (default `~/.ocframework/tools/<tool>`)
+— the framework-managed clone, auto-cloned from the spec's git spec at
+`init`/`reconfigure` and fast-forwarded (`git pull --ff-only`) on
+`reconfigure`; a diverged managed clone is a YELLOW note with manual
+remediation, never a reset. A source must be a git repository (the
+engine reconstructs merge bases via `git show`); a remote that differs
+from the spec's git spec is a YELLOW note only (a fork is a legitimate
+intent).
+
+`framework-config/<tool>/` still holds the global-layer stubs (auth,
+dsh-freehand's cordis/credentials stubs and the web bind-all overlay).
+
+Layers: **global** (host, read-only mounts) < **project** (the config
+worktree) < dsh-freehand's native **session** layer (each ACP session
+is a child dsh with its own `DSH_HOME` under the gitignored
+`<config>/state/` on the project mount — profiles, sessions, logs and
+the router's control socket). The lock file `.ocf-template.lock` stores
+one `source_commit` SHA — the commit of whatever repository the content
+was materialized from (framework repo for profiles, tool repo for
+flavors; locks written by older framework versions carrying
+`framework_commit` are dual-read, degrading honestly when the SHA does
+not exist in the actual source). Base content is reconstructed via
+`git show` from the source repo; a lost SHA degrades to additive-only
+merging. Conflicts resolve to the user's version and are reported —
+the framework never commits (it prints a suggested commit command after
+a sync). `ocframework diff` previews the merge read-only and adds a
+sandbox-harness drift section (shadow-reconcile, SHA-free — the
+rendered files compose/devcontainer/.env converge by state, not by
+version); `launch` warns (YELLOW) when the template content differs
+between the locked and current source commits.
+
+Old experimental dsh harnesses (the in-tree flavor from the arch-change)
+migrate by regeneration: `OCF_AGENT_TOOL=dsh` no longer matches a
+supported tool → the standard invalid-config error with `init --force
+--tool dsh-freehand`; their framework-repo lock SHAs do not exist in
+the tool repo, so a first sync degrades to additive (accepted for
+experimental harnesses).
 
 ### Environment Variable Taxonomy
 
@@ -213,8 +276,9 @@ tool-specific ones must be prefixed.
 |---|---|
 | shared (no prefix) | `REMOTE_USER`, `XDG_*` |
 | sandbox | `OCF_IMAGE_ID`, `OCF_LOCAL_FRAMEWORK_PATH`, `OCF_LOCAL_PROJECTS_DIR`, `OCF_LOCAL_REPO_ROOT`, `OCF_REMOTE_FRAMEWORK_CONFIG_PATH`, `OCF_SESSION_SUFFIX`, `OCF_NPMRC_PATH`, `OCF_M2_SETTINGS_PATH`, `OCF_GITCONFIG_PATH`, `OCF_SSH_DIR_PATH`, `OCF_SSH_AGENT_DIR` |
+| tool sources (host process env only, never in `.env`/compose — the container never sees a source) | `OCF_TOOLS_DIR` (base dir of framework-managed tool-repo clones, default `~/.ocframework/tools`), `OCF_<TOOL>_SOURCE` (per-tool read-only override, e.g. `OCF_DSH_FREEHAND_SOURCE`) |
 | agent tool | `OCF_AGENT_TOOL`, `OCF_AGENT_VERSION` |
-| agent layers | `OCF_GLOBAL_CONFIG_PATH` (dir for opencode, file for qwen/dsh), `OCF_GLOBAL_AUTH_PATH` (opencode, dsh) |
+| agent layers | `OCF_GLOBAL_CONFIG_PATH` (dir for opencode, file for qwen/dsh-freehand), `OCF_GLOBAL_AUTH_PATH` (opencode, dsh-freehand) |
 | agent defaults via env | `OCF_MAIN_MODEL`, `OCF_BUILD_MODEL`, `OCF_SMALL_MODEL` (opt-in `models` feature, default off; keys always present in `.env` — empty value = off, never deleted, because qwen's framework settings reference the vars; custom values survive toggles, missing keys healed by `reconfigure`) |
 | tool-native (agent's own contract, never OCF-prefixed) | `OPENCODE_*`, `QWEN_*`, `DSH_*`, `DEEPSEEK_API_KEY`, `DEEPSEEK_SEARCH_BASE_URL` |
 | feature defaults (feature's own client contract, framework-managed) | `GRADLE_OPTS` (pinned to `-Dorg.gradle.daemon=false` in `.env` when the gradle feature is selected), `DOCKER_HOST` (pinned to `unix:///var/run/docker.sock` as a managed compose `environment:` entry when the docker feature is selected — never in `.env`, where it would leak into the build phase) |
@@ -276,11 +340,13 @@ Read-only mounts:
   credentials are env-only and `integration.connect` is denied in the
   framework config, so provider logins from inside the sandbox fail);
   qwen — `~/.qwen/settings.json` (injected as qwen's
-  `QWEN_CODE_SYSTEM_DEFAULTS_PATH`); dsh — `~/.dsh/cordis.patch.yml`
-  (system layer: provider route + default model) and
-  `~/.dsh/.credentials.yaml`, bind-mounted into the volume-backed
-  container `DSH_HOME` (host file if present, else framework stubs /
-  `/dev/null`).
+  `QWEN_CODE_SYSTEM_DEFAULTS_PATH`); dsh-freehand —
+  `~/.dsh/cordis.patch.yml` (system layer: provider route + default
+  model) and `~/.dsh/.credentials.yaml`, bind-mounted read-only into
+  the container root's `~/.dsh/` (host file if present, else framework
+  stubs / `/dev/null`); the acp-sandbox router passes the system-layer
+  patch to every child session explicitly, so it applies regardless of
+  the child's own `DSH_HOME`.
 - External framework plugins: the opencode `ocf-cost-guard` plugin lives
   in its own repo (github:dzharikhin/ocf-cost-guard-plugin) and is
   tag-pinned by the framework `config.json` (a git spec OpenCode 2
@@ -297,12 +363,16 @@ Read-write mounts:
 
 All tools authenticate via the env layer (opencode: provider env keys,
 e.g. `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`/`OPENAI_BASE_URL`, `ZAI_TOKEN`;
-qwen: `DASHSCOPE_API_KEY` or `OPENAI_API_KEY` + `OPENAI_BASE_URL`; dsh:
-the system layer's `apiKeyEnv` references — the shipped stub composes
-the zai route, so `ZAI_TOKEN`); dsh's credentials store must be
-owner-only (mode 0600) and `DSH_HOME` is a managed named volume
-(`dsh-home-<repo>`, suffixed per ACP postfix) holding profiles, sessions
-and logs, with the system-layer files bind-mounted over it read-only.
+qwen: `DASHSCOPE_API_KEY` or `OPENAI_API_KEY` + `OPENAI_BASE_URL`;
+dsh-freehand: the system layer's `apiKeyEnv` references — the shipped
+stub composes the zai route, so `ZAI_TOKEN`); dsh-freehand's
+credentials store must be owner-only (mode 0600). `DSH_HOME` stays
+pinned to `/home/${REMOTE_USER}/.dsh` in compose (the system-layer
+binds land there and the router reads the home patch from it), but
+there is no dsh-home named volume: session state lives in the
+gitignored `<config>/state/` on the project mount (each ACP session
+child owns its `DSH_HOME` there — profiles, sessions, logs and the
+router's control socket).
 
 ### Docker Feature (Docker engine, two modes)
 

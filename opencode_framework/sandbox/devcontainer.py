@@ -316,7 +316,7 @@ class DevcontainerGenerator(FileGenerator):
         the whole mode delta.
 
         Args:
-            agent_tool: Agent tool name ("opencode" | "qwen" | "dsh")
+            agent_tool: Agent tool name ("opencode" | "qwen" | "dsh-freehand")
             optional_features: Enabled optional features; the docker
                 feature renders the Docker Dockerfile block, others drop
                 the slot line

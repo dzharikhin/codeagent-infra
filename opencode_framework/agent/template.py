@@ -1,12 +1,20 @@
 """Project-layer template sync: materialize, drift, three-way merge.
 
-The framework layer is gone as a runtime config layer. Framework-curated
-project configuration lives in ``framework-config/<tool>/project-template/``
-and is materialized into the tool's config worktree as ordinary tracked
-project files (the project layer is mandatory). A lock file records the
-single framework commit the template set was applied from; ``reconfigure``
-three-way merges the current template into the worktree against that base,
-and the user always wins conflicts.
+The framework layer is gone as a runtime config layer. Project
+configuration is materialized into the tool's config worktree as
+ordinary tracked project files (the project layer is mandatory). A
+lock file records the single source commit the template set was
+applied from; ``reconfigure`` three-way merges the current template
+into the worktree against that base, and the user always wins
+conflicts.
+
+The engine is source-agnostic: it works against one source repository
+plus a path view of it (:class:`TemplateSource`). Builtin profiles
+(opencode, qwen) read the framework repo under
+``framework-config/<tool>/project-template/`` — every file under the
+prefix. External flavors (dsh-freehand) read the tool repository's
+clone against an explicit declared path list, so the tool repo's own
+README and state stay out of the project layer.
 
 Merge semantics per file (``.json``: recursive key-path merge, anything
 else: ``git merge-file`` line-based with ``--ours`` favoring). The lock is
@@ -26,13 +34,21 @@ from opencode_framework.git_ops import (
     changed_files_between,
     commit_exists,
     head_commit,
-    list_files_at_commit,
     read_file_at_commit,
     run_git_command,
 )
 
 TEMPLATE_LOCK_NAME = ".ocf-template.lock"
 TEMPLATE_DIR_NAME = "project-template"
+
+# Lock keys. ``source_commit`` is canonical (the SHA of whatever
+# repository the content was materialized from — framework repo for
+# builtin profiles, tool repo for external flavors); locks written by
+# older framework versions carry ``framework_commit`` and are still
+# honored (dual read), degrading honestly when the SHA does not exist
+# in the actual source repository.
+LOCK_SOURCE_KEY = "source_commit"
+LOCK_LEGACY_KEY = "framework_commit"
 
 # FileSync.action values.
 ACTION_UNCHANGED = "unchanged"
@@ -49,11 +65,11 @@ _MISSING = object()
 
 @dataclass
 class TemplateStaleness:
-    """Detected drift between the locked and current framework template.
+    """Detected drift between the locked and current source template.
 
     Attributes:
-        locked_commit: Framework commit the template was applied from.
-        head_commit: Framework repo HEAD at check time.
+        locked_commit: Source commit the template was applied from.
+        head_commit: Source repo HEAD at check time.
         changed_files: Template files that differ between the two
             commits (worktree-relative paths, sorted).
     """
@@ -79,11 +95,11 @@ class SyncReport:
     Attributes:
         tool: Agent tool the template belongs to.
         base_commit: Effective base SHA (lock value; None when degraded
-            — absent, unreadable, or unknown to the framework repo).
+            — absent, unreadable, or unknown to the source repo).
         degraded: True when the base could not be reconstructed and the
             run fell back to additive semantics (base = empty tree).
-        head_commit: Framework repo HEAD at run time (None when the
-            framework repo could not be resolved).
+        head_commit: Source repo HEAD at run time (None when the
+            source repo could not be resolved).
         complete: False when at least one managed file could not be
             processed; the lock is never advanced past a partial run.
         lock_written: True when this run created or advanced the lock.
@@ -112,70 +128,130 @@ class SyncReport:
         )
 
 
-def template_prefix(spec: ToolSpec) -> str:
-    """Repo-relative prefix of the tool's project template directory.
+@dataclass(frozen=True)
+class TemplateSource:
+    """Path view of one source repository for a tool's project layer.
+
+    Builtin profiles: the framework repository, ``prefix`` pointing at
+    ``framework-config/<tool>/project-template`` and every file under
+    it managed (empty ``declared_paths``). External flavors: the tool
+    repository clone, ``prefix`` "" (repo root) and an explicit
+    declared path list — a declared entry may be a file or a directory
+    (materialized recursively); everything else in the repository
+    (README, state, dotfiles) stays out of the project layer.
+    """
+
+    repo: Path
+    prefix: str = ""
+    declared_paths: Tuple[str, ...] = ()
+
+    def _repo_relpath(self, relpath: str) -> str:
+        """Map a worktree-relative path to a repo-relative blob path."""
+        if self.prefix:
+            return f"{self.prefix}/{relpath}"
+        return relpath
+
+    def worktree_file(self, relpath: str) -> Path:
+        """Path of one managed file in the source repository worktree."""
+        return self.repo / self._repo_relpath(relpath)
+
+    def worktree_files(self) -> List[str]:
+        """Sorted worktree-relative paths the source currently ships.
+
+        Empty when the source ships nothing (the tool has no project
+        template / the declared paths are all absent).
+        """
+        if not self.declared_paths:
+            template_dir = self.repo / self.prefix
+            if not template_dir.is_dir():
+                return []
+            return sorted(
+                str(path.relative_to(template_dir))
+                for path in template_dir.rglob("*")
+                if path.is_file()
+            )
+        found: List[str] = []
+        for declared in self.declared_paths:
+            path = self.repo / declared
+            if path.is_file():
+                found.append(declared)
+            elif path.is_dir():
+                found.extend(
+                    str(entry.relative_to(self.repo))
+                    for entry in path.rglob("*")
+                    if entry.is_file()
+                )
+        return sorted(set(found))
+
+    def files_at_commit(self, commit: str) -> List[str]:
+        """Sorted worktree-relative blob paths under the source's paths."""
+        result = run_git_command(
+            ["ls-tree", "-r", "--name-only", commit, "--", *self.diff_pathspecs()],
+            cwd=self.repo,
+        )
+        if result.returncode != 0:
+            return []
+        paths = [line for line in result.stdout.splitlines() if line.strip()]
+        return sorted(self.to_worktree_relpaths(paths))
+
+    def to_worktree_relpaths(self, paths: List[str]) -> List[str]:
+        """Map repo-relative blob paths to worktree-relative paths.
+
+        Builtin sources strip the template prefix; external sources
+        (prefix "") pass paths through. Paths outside the prefix (or
+        outside the declared set — best-effort here) are dropped.
+        """
+        if not self.prefix:
+            return list(paths)
+        marker = self.prefix + "/"
+        return [path[len(marker) :] for path in paths if path.startswith(marker)]
+
+    def read_at_commit(self, commit: str, relpath: str) -> Optional[str]:
+        """Read one managed file's blob content at a commit (fail-open)."""
+        return read_file_at_commit(commit, self._repo_relpath(relpath), self.repo)
+
+    def diff_pathspecs(self) -> List[str]:
+        """Git pathspecs covering every managed path of this source."""
+        if self.prefix:
+            return [self.prefix]
+        return list(self.declared_paths)
+
+
+def template_source(spec: ToolSpec, source_repo: Path) -> TemplateSource:
+    """Build the template source view of a repository for one tool.
 
     Args:
-        spec: ToolSpec providing the framework-config subdir.
+        spec: ToolSpec whose ``content_source`` selects the view.
+        source_repo: Source repository root (framework repo for
+            builtin profiles, the tool repo clone for external
+            flavors).
 
     Returns:
-        ``framework-config/<subdir>/project-template`` (no trailing
-        slash).
+        The TemplateSource view; callers surface the empty-file case
+        (no project template) themselves.
     """
-    return f"framework-config/{spec.framework_config_subdir}/{TEMPLATE_DIR_NAME}"
-
-
-def template_dir_path(framework_repo: Path, spec: ToolSpec) -> Path:
-    """Absolute path of the tool's project template directory.
-
-    Args:
-        framework_repo: Framework repository root.
-        spec: ToolSpec providing the framework-config subdir.
-
-    Returns:
-        The template directory (may not exist).
-    """
-    return (
-        framework_repo
-        / "framework-config"
-        / spec.framework_config_subdir
-        / TEMPLATE_DIR_NAME
+    content = spec.content_source
+    if content is None:
+        prefix = f"framework-config/{spec.framework_config_subdir}/{TEMPLATE_DIR_NAME}"
+        return TemplateSource(repo=source_repo, prefix=prefix)
+    return TemplateSource(
+        repo=source_repo,
+        prefix="",
+        declared_paths=tuple(content.paths),
     )
 
 
-def has_project_template(framework_repo: Path, spec: ToolSpec) -> bool:
-    """Whether the tool ships a project template at all.
+def has_project_template(source_repo: Path, spec: ToolSpec) -> bool:
+    """Whether the source currently ships project content for the tool.
 
     Args:
-        framework_repo: Framework repository root.
-        spec: ToolSpec providing the framework-config subdir.
+        source_repo: Source repository root (framework or tool repo).
+        spec: ToolSpec providing the content-source view.
 
     Returns:
-        True when the template directory exists and is non-empty.
+        True when the source ships at least one managed file.
     """
-    template_dir = template_dir_path(framework_repo, spec)
-    return template_dir.is_dir() and any(template_dir.iterdir())
-
-
-def template_files(framework_repo: Path, spec: ToolSpec) -> List[str]:
-    """List template files as worktree-relative paths.
-
-    Args:
-        framework_repo: Framework repository root.
-        spec: ToolSpec providing the framework-config subdir.
-
-    Returns:
-        Sorted relative paths (template-dir-relative); empty when the
-        tool ships no template.
-    """
-    template_dir = template_dir_path(framework_repo, spec)
-    if not template_dir.is_dir():
-        return []
-    return sorted(
-        str(path.relative_to(template_dir))
-        for path in template_dir.rglob("*")
-        if path.is_file()
-    )
+    return bool(template_source(spec, source_repo).worktree_files())
 
 
 def _lock_path(config_dir: Path) -> Path:
@@ -184,40 +260,47 @@ def _lock_path(config_dir: Path) -> Path:
 
 
 def read_template_lock(config_dir: Path) -> Optional[str]:
-    """Read the locked framework commit from a config worktree.
+    """Read the locked source commit from a config worktree.
 
     Args:
         config_dir: Config worktree directory.
 
     Returns:
         The locked full SHA, or None when the lock is absent,
-        unreadable, or does not carry a usable commit value.
+        unreadable, or does not carry a usable commit value. The
+        canonical ``source_commit`` key is preferred; locks written by
+        older framework versions (``framework_commit``) are still
+        honored.
     """
     try:
         data = json.loads(_lock_path(config_dir).read_text())
     except (OSError, ValueError):
         return None
     if isinstance(data, dict):
-        commit = data.get("framework_commit")
+        commit = data.get(LOCK_SOURCE_KEY)
+        if not (isinstance(commit, str) and commit):
+            commit = data.get(LOCK_LEGACY_KEY)
         if isinstance(commit, str) and commit:
             return commit
     return None
 
 
 def write_template_lock(config_dir: Path, commit: str) -> None:
-    """Write the template lock recording the applied framework commit.
+    """Write the template lock recording the applied source commit.
 
     Args:
         config_dir: Config worktree directory.
-        commit: Full framework repo SHA the template was applied from.
+        commit: Full SHA of the source repository (framework repo for
+            builtin profiles, tool repo for external flavors) the
+            template was applied from.
     """
     config_dir.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps({"framework_commit": commit}, indent=2) + "\n"
+    payload = json.dumps({LOCK_SOURCE_KEY: commit}, indent=2) + "\n"
     _lock_path(config_dir).write_text(payload)
 
 
 def materialize(
-    framework_repo: Path,
+    source_repo: Path,
     spec: ToolSpec,
     config_dir: Path,
 ) -> SyncReport:
@@ -231,22 +314,24 @@ def materialize(
     to run ``reconfigure`` for the merge.
 
     Args:
-        framework_repo: Framework repository root.
+        source_repo: Source repository root (framework repo for
+            builtin profiles, tool repo clone for external flavors).
         spec: ToolSpec of the tool being initialized.
         config_dir: Config worktree directory.
 
     Returns:
         SyncReport with per-file outcomes.
     """
-    report = SyncReport(tool=spec.name, head_commit=head_commit(framework_repo))
-    if not has_project_template(framework_repo, spec):
+    report = SyncReport(tool=spec.name, head_commit=head_commit(source_repo))
+    source = template_source(spec, source_repo)
+    theirs_files = source.worktree_files()
+    if not theirs_files:
         return report
     existing_lock = read_template_lock(config_dir)
     matches_template = True
-    template_dir = template_dir_path(framework_repo, spec)
-    for relpath in template_files(framework_repo, spec):
+    for relpath in theirs_files:
         try:
-            theirs = _read_file(template_dir / relpath)
+            theirs = _read_file(source.worktree_file(relpath))
             ours = _read_file(config_dir / relpath)
         except OSError:
             matches_template = False
@@ -275,7 +360,7 @@ def materialize(
     if existing_lock is not None:
         return report
     if report.head_commit is None:
-        report.warnings.append("framework repo HEAD unknown; template lock not written")
+        report.warnings.append("source repo HEAD unknown; template lock not written")
         return report
     if matches_template:
         write_template_lock(config_dir, report.head_commit)
@@ -290,22 +375,23 @@ def materialize(
 
 
 def sync(
-    framework_repo: Path,
+    source_repo: Path,
     spec: ToolSpec,
     config_dir: Path,
     apply: bool = True,
 ) -> SyncReport:
     """Three-way merge the current template into a config worktree.
 
-    The base is the locked framework commit reconstructed via git; a
+    The base is the locked source commit reconstructed via git; a
     missing or unrecoverable lock degrades to additive semantics (base
     = empty tree). Conflicts resolve to the user's version and are
     reported. With ``apply=False`` nothing is written (drift preview);
-    with ``apply=True`` the lock advances to framework HEAD only when
+    with ``apply=True`` the lock advances to the source HEAD only when
     every managed file was processed.
 
     Args:
-        framework_repo: Framework repository root.
+        source_repo: Source repository root (framework repo for
+            builtin profiles, tool repo clone for external flavors).
         spec: ToolSpec of the tool being synced.
         config_dir: Config worktree directory.
         apply: Write merged content when True; compute only when False.
@@ -313,10 +399,11 @@ def sync(
     Returns:
         SyncReport with per-file outcomes and warnings.
     """
-    report = SyncReport(tool=spec.name, head_commit=head_commit(framework_repo))
-    if not has_project_template(framework_repo, spec):
+    report = SyncReport(tool=spec.name, head_commit=head_commit(source_repo))
+    source = template_source(spec, source_repo)
+    theirs_files = source.worktree_files()
+    if not theirs_files:
         return report
-    prefix = template_prefix(spec)
     lock = read_template_lock(config_dir)
     base_commit: Optional[str] = lock
     if lock is None:
@@ -325,25 +412,17 @@ def sync(
         report.warnings.append(
             "no template lock found; merging additively (base = empty)"
         )
-    elif not commit_exists(lock, cwd=framework_repo):
+    elif not commit_exists(lock, cwd=source_repo):
         report.degraded = True
         base_commit = None
         report.warnings.append(
             f"locked template commit {lock[:12]} not found in the "
-            "framework repo; merging additively (base = empty)"
+            "source repo; merging additively (base = empty)"
         )
     report.base_commit = base_commit
     base_files: List[str] = (
-        []
-        if base_commit is None
-        else [
-            path[len(prefix) + 1 :]
-            for path in list_files_at_commit(base_commit, prefix, framework_repo)
-            if path.startswith(prefix + "/")
-        ]
+        [] if base_commit is None else source.files_at_commit(base_commit)
     )
-    template_dir = template_dir_path(framework_repo, spec)
-    theirs_files = template_files(framework_repo, spec)
     theirs_set = set(theirs_files)
     managed = sorted(set(base_files) | set(theirs_files))
     complete = True
@@ -352,7 +431,9 @@ def sync(
         try:
             ours = _read_file(config_dir / relpath)
             theirs = (
-                _read_file(template_dir / relpath) if relpath in theirs_set else None
+                _read_file(source.worktree_file(relpath))
+                if relpath in theirs_set
+                else None
             )
         except OSError:
             report.files.append(
@@ -364,13 +445,9 @@ def sync(
             complete = False
             continue
         base = (
-            None
-            if base_commit is None
-            else read_file_at_commit(base_commit, f"{prefix}/{relpath}", framework_repo)
+            None if base_commit is None else source.read_at_commit(base_commit, relpath)
         )
-        new_content, entry, notes = _sync_file(
-            relpath, ours, base, theirs, framework_repo
-        )
+        new_content, entry, notes = _sync_file(relpath, ours, base, theirs, source_repo)
         report.files.append(entry)
         report.warnings.extend(f"{relpath}: {note}" for note in notes)
         if entry.action == ACTION_HELD:
@@ -398,7 +475,7 @@ def sync(
             "held file(s) and re-run 'ocframework reconfigure'"
         )
     elif report.head_commit is None:
-        report.warnings.append("framework repo HEAD unknown; lock not advanced")
+        report.warnings.append("source repo HEAD unknown; lock not advanced")
     if wrote_any:
         report.warnings.append(
             f"project layer updated — commit it when reviewed, e.g.: git -C "
@@ -409,21 +486,22 @@ def sync(
 
 
 def template_staleness(
-    framework_repo: Path,
+    source_repo: Path,
     spec: ToolSpec,
     config_dir: Path,
 ) -> Optional[TemplateStaleness]:
-    """Check whether the framework's template moved past the project lock.
+    """Check whether the source's template moved past the project lock.
 
-    Compares the locked framework commit with the repo HEAD through
-    ``git diff <lock> <head> -- <template prefix>``, so framework
-    commits that do not touch the tool's template do not count as
-    drift. Fail-open: a missing lock, an unknown HEAD or a lost SHA
+    Compares the locked source commit with the repo HEAD through
+    ``git diff <lock> <head> -- <source pathspecs>``, so source
+    commits that do not touch the tool's template paths do not count
+    as drift. Fail-open: a missing lock, an unknown HEAD or a lost SHA
     yield None (launch's mandatory-layer validation owns the
     missing-lock hard error).
 
     Args:
-        framework_repo: Framework repository root.
+        source_repo: Source repository root (framework repo for
+            builtin profiles, tool repo clone for external flavors).
         spec: ToolSpec of the selected tool.
         config_dir: Config worktree directory carrying the lock.
 
@@ -431,21 +509,19 @@ def template_staleness(
         TemplateStaleness when the template content differs between the
         locked and current commits; None when fresh or undecidable.
     """
-    if not has_project_template(framework_repo, spec):
+    source = template_source(spec, source_repo)
+    if not source.worktree_files():
         return None
-    head = head_commit(framework_repo)
+    head = head_commit(source_repo)
     if head is None:
         return None
     lock = read_template_lock(config_dir)
     if lock is None or lock == head:
         return None
-    if not commit_exists(lock, cwd=framework_repo):
+    if not commit_exists(lock, cwd=source_repo):
         return None
-    prefix = template_prefix(spec)
-    changed = changed_files_between(lock, head, prefix, framework_repo)
-    changed_files = sorted(
-        path[len(prefix) + 1 :] for path in changed if path.startswith(prefix + "/")
-    )
+    changed = changed_files_between(lock, head, source.diff_pathspecs(), source_repo)
+    changed_files = sorted(source.to_worktree_relpaths(changed))
     if not changed_files:
         return None
     return TemplateStaleness(
@@ -460,7 +536,7 @@ def _sync_file(
     ours: Optional[str],
     base: Optional[str],
     theirs: Optional[str],
-    framework_repo: Path,
+    source_repo: Path,
 ) -> Tuple[Optional[str], FileSync, List[str]]:
     """Compute one managed file's outcome from the (ours, base, theirs) triple.
 
@@ -471,8 +547,8 @@ def _sync_file(
             or degraded).
         theirs: Current template content (None when the template no
             longer ships the file).
-        framework_repo: Framework repository root (text merges run
-            git merge-file from here).
+        source_repo: Source repository the text merge runs git
+            merge-file in.
 
     Returns:
         (new content or None to keep the file as-is, FileSync outcome,
@@ -530,7 +606,7 @@ def _sync_file(
         )
     if relpath.endswith(".json"):
         return _merge_json_file(relpath, ours, base, theirs)
-    return _merge_text_file(relpath, ours, base, theirs, framework_repo)
+    return _merge_text_file(relpath, ours, base, theirs, source_repo)
 
 
 def _merge_json_file(
@@ -642,14 +718,14 @@ def _merge_text_file(
     ours: str,
     base: Optional[str],
     theirs: str,
-    framework_repo: Path,
+    source_repo: Path,
 ) -> Tuple[Optional[str], FileSync, List[str]]:
     """Three-way merge one text file via ``git merge-file --ours``.
 
     Non-conflicting template changes merge in; conflicting hunks keep
     the local version.
     """
-    merged, conflicts = _git_merge_file(ours, base or "", theirs, framework_repo)
+    merged, conflicts = _git_merge_file(ours, base or "", theirs, source_repo)
     if merged is None:
         return (
             None,
@@ -680,7 +756,7 @@ def _git_merge_file(
     ours: str,
     base: str,
     theirs: str,
-    framework_repo: Path,
+    source_repo: Path,
 ) -> Tuple[Optional[str], int]:
     """Run ``git merge-file`` over three text buffers.
 
@@ -693,7 +769,7 @@ def _git_merge_file(
         ours: Local content (wins conflicts).
         base: Common ancestor content ("" when unknown).
         theirs: Template content.
-        framework_repo: Repository the command runs in.
+        source_repo: Repository the command runs in.
 
     Returns:
         (merged text, conflict count); merged is None on git failure.
@@ -715,7 +791,7 @@ def _git_merge_file(
                 str(base_path),
                 str(theirs_path),
             ],
-            cwd=framework_repo,
+            cwd=source_repo,
         )
         favored = run_git_command(
             [
@@ -727,7 +803,7 @@ def _git_merge_file(
                 str(base_path),
                 str(theirs_path),
             ],
-            cwd=framework_repo,
+            cwd=source_repo,
         )
     if favored.returncode < 0 or count.returncode < 0:
         return None, 0

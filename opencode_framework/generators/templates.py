@@ -538,7 +538,7 @@ _README_SECTIONS: Dict[str, Dict[str, str]] = {
         ),
         "docs": "- Qwen Code docs: https://github.com/QwenLM/qwen-code",
     },
-    "dsh": {
+    "dsh-freehand": {
         "models": (
             "### Available Models\n"
             "\n"
@@ -558,7 +558,9 @@ _README_SECTIONS: Dict[str, Dict[str, str]] = {
         "install": (
             "Node.js 24 + `npm install -g @deepseek-ai/dsh pnpm@10` and "
             "`ripgrep` in the Dockerfile, version-pinned via the "
-            "`OCF_AGENT_VERSION` build arg."
+            "`OCF_AGENT_VERSION` build arg. pnpm installs promoted "
+            "plugins into `.dsh/node_modules/` (gitignored) at agent "
+            "runtime."
         ),
         "config_layers": (
             "## Configuration Layers\n"
@@ -567,31 +569,21 @@ _README_SECTIONS: Dict[str, Dict[str, str]] = {
             "\n"
             "| Layer | Location |\n"
             "|---|---|\n"
-            "| Global | host `~/.dsh/cordis.patch.yml` (provider route + "
-            "default model), `~/.dsh/.credentials.yaml` and `~/.dsh/.env`, "
-            "bind-mounted read-only into the volume-backed container "
-            "`DSH_HOME`; framework stubs stand in when the host files are "
-            "missing |\n"
-            "| Project | this `.dsh/` worktree: `cordis.patch.yml` "
-            "(materialized from the framework's project-template and yours "
-            "to edit; `ocframework reconfigure` merges template updates, "
-            "your edits win) and `root.patch.yml` (the ACP router wiring) |\n"
-            "| Session | per-session profiles under the `DSH_HOME` volume: "
-            "every ACP session is its own dsh child process, so "
-            "`plugin_manager` installs live only in that session |\n"
+            "| Global (system) | host `~/.dsh/cordis.patch.yml` (provider "
+            "route + default model), `~/.dsh/.credentials.yaml` and "
+            "`~/.dsh/.env` — bind-mounted read-only into the container "
+            "root's `~/.dsh/`; framework stubs stand in when the host "
+            "files are missing |\n"
+            "| Project | this `.dsh/` worktree: `cordis.patch.yml`, "
+            "`root.patch.yml`, `plugins/`, `promoted.txt` — materialized "
+            "from the dsh-freehand tool repository and yours to edit; "
+            "`ocframework reconfigure` merges tool-repo updates, your "
+            "edits win |\n"
+            "| Session | `.dsh/state/` (gitignored): every ACP session "
+            "is its own dsh child process with its own profile under "
+            "its own `DSH_HOME`, so `plugin_manager` installs live "
+            "only in that session |\n"
             "\n"
-        ),
-        "credentials": (
-            "Saving settings or keys through the in-container Web UI "
-            "fails against the read-only mounts - edit the system layer "
-            "on the host instead: `~/.dsh/cordis.patch.yml` (provider "
-            "route, default model) and `~/.dsh/.credentials.yaml` "
-            "(must be owner-only, mode 0600; the framework stub is "
-            "fixed up at `init`). Provider keys come from the "
-            "environment: put them in this `.dsh/.env`, in the host "
-            "`~/.dsh/.env`, or pass with `launch -e` - every variable "
-            "reaches the container and is inherited by session "
-            "children.\n"
         ),
         "serve": (
             "## Run the Web UI\n"
@@ -612,26 +604,32 @@ _README_SECTIONS: Dict[str, Dict[str, str]] = {
             "`http://127.0.0.1:<host-port>/?token=…` (pass "
             "`--server=5000` to fix the host port; without a value a "
             "free port is auto-assigned). Plain `launch` runs bare "
-            "`dsh`, which exits with a usage error - use `--server` or "
-            "pass through explicitly, e.g. `{{LAUNCH_COMMAND}} -- web "
-            "--no-open` or `{{LAUNCH_COMMAND}} -- --profile headless "
-            '"run tests"`.\n'
+            "`dsh`, which exits with a usage error - use `--server`, "
+            "`--acp`, or pass through explicitly, e.g. "
+            "`{{LAUNCH_COMMAND}} -- web --no-open`.\n"
         ),
         "acp": (
             "## Editor Integration (ACP)\n"
             "\n"
-            "ACP runs a root dsh whose ACP bridge is the acp-sandbox\n"
-            "router (see `.dsh/root.patch.yml`): every editor session\n"
-            "becomes a dedicated child dsh process with its own profile,\n"
-            "so session-scoped plugin installs never leak between\n"
-            "sessions and project-layer edits reach only future\n"
-            "sessions:\n"
+            "ACP runs a root dsh whose stock bridge row is disabled by "
+            "the project-layer `root.patch.yml`, mounting the "
+            "acp-sandbox router: every editor session becomes a "
+            "dedicated child dsh process with its own profile and "
+            "`DSH_HOME` under `.dsh/state/`, so session-scoped plugin "
+            "installs never leak between sessions:\n"
             "\n"
             "```sh\n"
             "{{LAUNCH_COMMAND}} --acp <postfix>\n"
             "```\n"
+            "\n"
+            "The router also serves an HTTP JSON control API on a unix "
+            "socket (path in `.dsh/state/root.sock`) - see the "
+            "dsh-freehand tool repo README for the curl workflow "
+            "(sessions/new, send, close, logs).\n"
         ),
         "docs": (
+            "- dsh-freehand tool repository: "
+            "https://github.com/dzharikhin/dsh-freehand\n"
             "- dsh repository: https://github.com/deepseek-ai/deepseek-harness\n"
             "- dsh docs site: https://deepseek-harness.github.io/deepseek-harness/"
         ),
@@ -764,7 +762,7 @@ class TemplateHandler:
             global_config_path: Path to the global config layer (dir or file)
             global_auth_path: Path to the global auth file (opencode and dsh)
             framework_repo_path: Path to framework repository
-            agent_tool: Agent tool name ("opencode" | "qwen" | "dsh")
+            agent_tool: Agent tool name ("opencode" | "qwen" | "dsh-freehand")
             npmrc_path: Host ``~/.npmrc`` path when the file exists,
                 else None/"" (compose then falls back to /dev/null)
             m2_settings_path: Host ``~/.m2/settings.xml`` path when the
@@ -833,7 +831,7 @@ class TemplateHandler:
             port_mappings: List of Docker-style port mappings (e.g., ["8080:8080"])
             java_build_tools: Enabled Java build tools (e.g., ["maven"], ["gradle"]).
                 Empty/None mounts no build-tool volumes.
-            agent_tool: Agent tool name ("opencode" | "qwen" | "dsh")
+            agent_tool: Agent tool name ("opencode" | "qwen" | "dsh-freehand")
             docker_caps: Caps-mode selector for the docker feature —
                 switches the data-root mount target and the security
                 block to the caps variants (rootless outer daemon)
@@ -890,18 +888,6 @@ class TemplateHandler:
                 f"{data_root_target}"
             )
 
-        # dsh composes its system layer inside a volume-backed DSH_HOME:
-        # the named volume carries the mutable state (profiles/,
-        # sessions/, logs/) and the system-layer file binds in the
-        # agent mount fragment land over it (mount ordering by target
-        # depth). Per-postfix volume names give every ACP container its
-        # own DSH_HOME, so concurrent roots never collide on profiles.
-        if tool == "dsh":
-            additional_volume_mounts += (
-                f"\n      - {managed_volume_name('dsh-home', repo_name, tool)}:"
-                "/home/${REMOTE_USER}/.dsh"
-            )
-
         if host_ssh_dir_path("ssh" in (optional_features or [])) and ssh_files:
             additional_volume_mounts += "".join(
                 f"\n{ssh_file_mount_line(rel)}" for rel in ssh_files
@@ -928,8 +914,6 @@ class TemplateHandler:
                 volume_keys.extend(managed_volume_keys("m2", repo_name, tool))
             if "gradle" in tools:
                 volume_keys.extend(managed_volume_keys("gradle", repo_name, tool))
-        if tool == "dsh":
-            volume_keys.extend(managed_volume_keys("dsh-home", repo_name, tool))
 
         top_level_volumes_section = ""
         if volume_keys:
@@ -996,7 +980,7 @@ class TemplateHandler:
             debug_command: CLI debug command
             shell_command: CLI shell command
             branch_name: Git branch name for config worktree
-            agent_tool: Agent tool name ("opencode" | "qwen" | "dsh")
+            agent_tool: Agent tool name ("opencode" | "qwen" | "dsh-freehand")
 
         Returns:
             Rendered README content

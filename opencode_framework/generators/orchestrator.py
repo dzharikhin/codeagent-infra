@@ -73,9 +73,12 @@ class GenerationOrchestrator:
         (runtime_data / ".local" / "share").mkdir(parents=True, exist_ok=True)
         (runtime_data / ".local" / "state").mkdir(parents=True, exist_ok=True)
 
-        # Create symlink to framework-nuts-and-bolts
+        # Create symlink to framework-nuts-and-bolts (tools that mount
+        # the nuts dirs only; external flavors ship self-contained
+        # content and mount nothing)
         framework_repo_path = ctx.global_settings.framework_repo_path
-        if framework_repo_path:
+        spec = get_tool_spec(ctx.agent_tool)
+        if framework_repo_path and spec.mounts_nuts:
             nuts_and_bolts_src = Path(framework_repo_path) / "framework-nuts-and-bolts"
             nuts_and_bolts_link = config_dir / "framework-nuts-and-bolts"
             if nuts_and_bolts_src.is_dir() and not nuts_and_bolts_link.exists():
@@ -89,7 +92,7 @@ class GenerationOrchestrator:
 
         Args:
             repo_root: Root of the repository
-            agent_tool: Agent tool name ("opencode" | "qwen" | "dsh")
+            agent_tool: Agent tool name ("opencode" | "qwen" | "dsh-freehand")
 
         Returns:
             Path to backup directory, or None if nothing to backup

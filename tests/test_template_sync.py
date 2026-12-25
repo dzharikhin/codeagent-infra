@@ -21,9 +21,11 @@ from opencode_framework.agent.template import (
     materialize,
     read_template_lock,
     sync,
+    template_source,
     template_staleness,
     write_template_lock,
 )
+from opencode_framework.git_ops import head_commit
 
 pytestmark = pytest.mark.skipif(
     shutil.which("git") is None,
@@ -140,6 +142,25 @@ class TestTemplateLock:
     def test_unreadable_lock_reads_none(self, config_dir: Path):
         (config_dir / TEMPLATE_LOCK_NAME).write_text("not json")
         assert read_template_lock(config_dir) is None
+
+    def test_roundtrip_writes_source_commit_key(self, config_dir: Path):
+        write_template_lock(config_dir, "abc123")
+        import json
+
+        data = json.loads((config_dir / TEMPLATE_LOCK_NAME).read_text())
+        assert data == {"source_commit": "abc123"}
+
+    def test_legacy_framework_commit_is_dual_read(self, config_dir: Path):
+        (config_dir / TEMPLATE_LOCK_NAME).write_text(
+            '{"framework_commit": "legacy-sha"}\n'
+        )
+        assert read_template_lock(config_dir) == "legacy-sha"
+
+    def test_source_commit_wins_over_legacy_key(self, config_dir: Path):
+        (config_dir / TEMPLATE_LOCK_NAME).write_text(
+            '{"framework_commit": "legacy-sha", "source_commit": "new-sha"}\n'
+        )
+        assert read_template_lock(config_dir) == "new-sha"
 
 
 class TestMaterialize:
@@ -534,8 +555,227 @@ class TestGitOpsHelpers:
         _update_template(framework_repo, "config.json", '{"x": 1}\n')
         tip = _commit_all(framework_repo, "template change")
         prefix = "framework-config/opencode/project-template"
-        assert changed_files_between(base, tip, prefix, framework_repo) == [
+        assert changed_files_between(base, tip, [prefix], framework_repo) == [
             f"{prefix}/config.json"
         ]
         later = _commit_all(framework_repo, "empty commit")
-        assert changed_files_between(tip, later, prefix, framework_repo) == []
+        assert changed_files_between(tip, later, [prefix], framework_repo) == []
+
+
+# ---------------------------------------------------------------------------
+# External tool-repository sources (flavors: dsh-freehand)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def tool_repo(tmp_path: Path) -> Path:
+    """A dsh-freehand-like tool repository (flat layout, runtime state)."""
+    repo = tmp_path / "tool-repo"
+    repo.mkdir()
+    _git(repo, "init")
+    _git(repo, "config", "user.email", "tool@example.com")
+    _git(repo, "config", "user.name", "Tool Dev")
+    (repo / "cordis.patch.yml").write_text("# preset\n- id: hmr\n  disabled: false\n")
+    (repo / "root.patch.yml").write_text("# root wiring\n- id: acp\n  disabled: true\n")
+    (repo / "AGENTS.md").write_text("# tool conventions\n")
+    (repo / "package.json").write_text('{"name": "dsh-freehand-project"}\n')
+    (repo / "README.md").write_text("# dsh-freehand\nThe tool's own readme.\n")
+    plugin = repo / "plugins" / "acp-sandbox"
+    plugin.mkdir(parents=True)
+    (plugin / "index.js").write_text("// router\n")
+    state = repo / "state"
+    state.mkdir()
+    (state / "root.sock").write_text("socket-pointer\n")
+    _commit_all(repo, "tool repo initial")
+    return repo
+
+
+@pytest.fixture
+def external_spec():
+    """A spec whose project layer comes from the external tool repo."""
+    from dataclasses import replace
+
+    from opencode_framework.agent.registry import (
+        DSH_FREEHAND_TOOL_SPEC,
+        ExternalContent,
+    )
+
+    return replace(
+        DSH_FREEHAND_TOOL_SPEC,
+        content_source=ExternalContent(
+            git_spec="file:///nowhere/dsh-freehand.git",
+            paths=("AGENTS.md", "cordis.patch.yml", "package.json", "plugins"),
+        ),
+    )
+
+
+class TestExternalTemplateSource:
+    """The engine works against a tool repo via its declared path list."""
+
+    def test_declared_paths_only(self, tool_repo: Path, external_spec):
+        source = template_source(external_spec, tool_repo)
+        files = source.worktree_files()
+        assert "AGENTS.md" in files
+        assert "cordis.patch.yml" in files
+        assert "package.json" in files
+        # Directory entries expand recursively.
+        assert "plugins/acp-sandbox/index.js" in files
+        # Undeclared repo content stays out (README, runtime state).
+        assert "README.md" not in files
+        assert not any(path.startswith("state/") for path in files)
+
+    def test_has_project_template_declared_only(self, tool_repo: Path, external_spec):
+        assert has_project_template(tool_repo, external_spec) is True
+        # A repo where all declared paths are gone ships no template.
+        assert has_project_template(tool_repo, get_tool_spec("opencode")) is False
+
+    def test_files_at_commit(self, tool_repo: Path, external_spec):
+        source = template_source(external_spec, tool_repo)
+        sha = _commit_all(tool_repo, "recommit")
+        files = source.files_at_commit(sha)
+        assert "AGENTS.md" in files
+        assert "plugins/acp-sandbox/index.js" in files
+        assert "README.md" not in files
+
+    def test_diff_pathspecs_are_the_declared_paths(
+        self, tool_repo: Path, external_spec
+    ):
+        source = template_source(external_spec, tool_repo)
+        assert source.diff_pathspecs() == [
+            "AGENTS.md",
+            "cordis.patch.yml",
+            "package.json",
+            "plugins",
+        ]
+
+
+class TestExternalMaterialize:
+    def test_writes_declared_paths_only(
+        self, tool_repo: Path, external_spec, config_dir
+    ):
+        report = materialize(tool_repo, external_spec, config_dir)
+        assert _action(report, "cordis.patch.yml") == ACTION_ADDED
+        assert _action(report, "plugins/acp-sandbox/index.js") == ACTION_ADDED
+        assert (config_dir / "plugins" / "acp-sandbox" / "index.js").is_file()
+        # The tool repo's own files never land in the project layer.
+        assert not (config_dir / "README.md").exists()
+        assert not (config_dir / "state").exists()
+
+    def test_lock_is_tool_repo_head(self, tool_repo: Path, external_spec, config_dir):
+        materialize(tool_repo, external_spec, config_dir)
+        lock = read_template_lock(config_dir)
+        head = head_commit(tool_repo)
+        assert lock is not None and head is not None and lock == head
+
+    def test_existing_files_never_touched(
+        self, tool_repo: Path, external_spec, config_dir
+    ):
+        _write(config_dir, "cordis.patch.yml", "# user preset\n")
+        report = materialize(tool_repo, external_spec, config_dir)
+        assert _action(report, "cordis.patch.yml") == ACTION_KEPT
+        assert _read(config_dir, "cordis.patch.yml") == "# user preset\n"
+
+
+class TestExternalSync:
+    def test_user_edit_wins_over_template_change(
+        self, tool_repo: Path, external_spec, config_dir
+    ):
+        materialize(tool_repo, external_spec, config_dir)
+        _write(config_dir, "cordis.patch.yml", "# user preset\n")
+        (tool_repo / "cordis.patch.yml").write_text("# tool v2 preset\n")
+        _commit_all(tool_repo, "tool template change")
+
+        report = sync(tool_repo, external_spec, config_dir, apply=True)
+
+        assert _action(report, "cordis.patch.yml") == ACTION_KEPT
+        assert _read(config_dir, "cordis.patch.yml") == "# user preset\n"
+
+    def test_untouched_file_fast_forwards(
+        self, tool_repo: Path, external_spec, config_dir
+    ):
+        materialize(tool_repo, external_spec, config_dir)
+        (tool_repo / "cordis.patch.yml").write_text("# tool v2 preset\n")
+        _commit_all(tool_repo, "tool template change")
+
+        report = sync(tool_repo, external_spec, config_dir, apply=True)
+
+        assert _action(report, "cordis.patch.yml") == ACTION_FAST_FORWARD
+        assert _read(config_dir, "cordis.patch.yml") == "# tool v2 preset\n"
+        assert read_template_lock(config_dir) == head_commit(tool_repo)
+
+    def test_new_file_under_declared_dir_is_added(
+        self, tool_repo: Path, external_spec, config_dir
+    ):
+        materialize(tool_repo, external_spec, config_dir)
+        meter = tool_repo / "plugins" / "meter"
+        meter.mkdir()
+        (meter / "index.js").write_text("// meter\n")
+        _commit_all(tool_repo, "new plugin")
+
+        report = sync(tool_repo, external_spec, config_dir, apply=True)
+
+        assert _action(report, "plugins/meter/index.js") == ACTION_ADDED
+        assert (config_dir / "plugins" / "meter" / "index.js").is_file()
+
+    def test_dropped_file_removed_when_untouched(
+        self, tool_repo: Path, external_spec, config_dir
+    ):
+        materialize(tool_repo, external_spec, config_dir)
+        (tool_repo / "AGENTS.md").unlink()
+        _commit_all(tool_repo, "drop conventions")
+
+        report = sync(tool_repo, external_spec, config_dir, apply=True)
+
+        assert _action(report, "AGENTS.md") == ACTION_REMOVED
+        assert not (config_dir / "AGENTS.md").exists()
+
+    def test_framework_commit_lock_degrades_additively(
+        self, tool_repo: Path, external_spec, config_dir
+    ):
+        """A lock SHA from the framework repo (a migrated harness) does
+        not exist in the tool repo: the sync degrades to additive
+        (user files keep), never crashes."""
+        materialize(tool_repo, external_spec, config_dir)
+        (config_dir / TEMPLATE_LOCK_NAME).write_text(
+            '{"framework_commit": "' + "f" * 40 + '"}\n'
+        )
+        _write(config_dir, "package.json", '{"name": "user-project"}\n')
+
+        report = sync(tool_repo, external_spec, config_dir, apply=True)
+
+        assert report.degraded is True
+        assert _read(config_dir, "package.json") == '{"name": "user-project"}\n'
+
+
+class TestExternalTemplateStaleness:
+    def test_stale_when_declared_file_changes(
+        self, tool_repo: Path, external_spec, config_dir
+    ):
+        materialize(tool_repo, external_spec, config_dir)
+        (tool_repo / "cordis.patch.yml").write_text("# tool v2 preset\n")
+        _commit_all(tool_repo, "tool change")
+
+        staleness = template_staleness(tool_repo, external_spec, config_dir)
+
+        assert staleness is not None
+        assert staleness.changed_files == ["cordis.patch.yml"]
+
+    def test_silent_when_undeclared_file_changes(
+        self, tool_repo: Path, external_spec, config_dir
+    ):
+        materialize(tool_repo, external_spec, config_dir)
+        (tool_repo / "README.md").write_text("# tool readme v2\n")
+        _commit_all(tool_repo, "readme change")
+
+        assert template_staleness(tool_repo, external_spec, config_dir) is None
+
+    def test_silent_when_tool_repo_has_no_declared_content(
+        self, tmp_path: Path, external_spec, config_dir
+    ):
+        empty_repo = tmp_path / "empty-tool"
+        empty_repo.mkdir()
+        _git(empty_repo, "init")
+        _git(empty_repo, "config", "user.email", "t@example.com")
+        _git(empty_repo, "config", "user.name", "T")
+        _commit_all(empty_repo, "empty")
+        assert template_staleness(empty_repo, external_spec, config_dir) is None

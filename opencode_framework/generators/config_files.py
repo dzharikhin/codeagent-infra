@@ -128,6 +128,17 @@ node_modules/
 .env.local
 *.local.json
 """
+        # Per-tool extras from the content source: the external
+        # flavor's runtime state (dsh-freehand: the session router's
+        # state/ dir with child DSH_HOME, logs and the control-socket
+        # pointer, plus pnpm's lockfile for promoted plugins).
+        content = get_tool_spec(ctx.agent_tool).content_source
+        if content is not None and content.gitignore_extra:
+            gitignore_content += (
+                "\n# Tool runtime state (from the tool repository)\n"
+                + "\n".join(content.gitignore_extra)
+                + "\n"
+            )
 
         gitignore_path = ctx.config_dir / ".gitignore"
         gitignore_path.write_text(gitignore_content)

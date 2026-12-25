@@ -1,11 +1,12 @@
 """Agent tool registry: one ToolSpec per supported agent CLI.
 
-Holds every piece of tool-specific knowledge (opencode, qwen, dsh) as
-frozen data: binary/service name, serve command, install mechanism, and
-the compose/env fragments that fill the agent slots in the sandbox
-templates (``{{AGENT_ENV}}``, ``{{AGENT_MOUNTS}}``, ``{{AGENT_FEATURE}}``,
-``{{AGENT_INSTALL}}``). Sandbox code consumes these specs but never
-defines tool knowledge itself.
+Holds every piece of tool-specific knowledge (opencode, qwen,
+dsh-freehand) as frozen data: binary/service name, serve command,
+install mechanism, and the compose/env fragments that fill the agent
+slots in the sandbox templates (``{{AGENT_ENV}}``,
+``{{AGENT_MOUNTS}}``, ``{{AGENT_FEATURE}}``, ``{{AGENT_INSTALL}}``).
+Sandbox code consumes these specs but never defines tool knowledge
+itself.
 """
 
 from dataclasses import dataclass
@@ -127,6 +128,36 @@ class InstallSpec:
 
 
 @dataclass(frozen=True)
+class ExternalContent:
+    """Project-layer content shipped by an external tool repository.
+
+    Flavors (dsh-freehand) are standalone products: the tool repo owns
+    the project-layer content — patches, plugins, the promotion list,
+    the agent conventions — and ocframework materializes the declared
+    paths from a clone of that repository into the config worktree
+    (never a copy of the whole repo: the tool's own README and runtime
+    state stay out of the project layer). The git spec is hardcoded
+    per tool, exactly like every other piece of tool knowledge —
+    integrating a new external tool is development, not configuration.
+
+    Attributes:
+        git_spec: Clone URL of the tool repository (the framework
+            auto-clones it under ``$OCF_TOOLS_DIR`` when no local
+            source exists; see ``agent.tool_source``).
+        paths: Repo-relative paths materialized into the config
+            worktree. An entry may be a file or a directory
+            (materialized recursively).
+        gitignore_extra: Extra lines appended to the generated config
+            worktree ``.gitignore`` (the tool's runtime state, e.g.
+            dsh-freehand's ``state/``).
+    """
+
+    git_spec: str
+    paths: Tuple[str, ...]
+    gitignore_extra: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class ToolSpec:
     """Everything the framework needs to know about one agent tool."""
 
@@ -191,6 +222,17 @@ class ToolSpec:
     # ``stub_relpath`` (dsh keeps the credentials stub separate from
     # the home-patch stub). None falls back to ``stub_relpath``.
     auth_stub_relpath: Optional[Tuple[str, ...]] = None
+    # Project-layer content source. None = a builtin profile: the
+    # framework repo's framework-config/<subdir>/project-template/
+    # is the source (opencode, qwen). An ExternalContent = a flavor:
+    # the project layer is materialized from a clone of the external
+    # tool repository (dsh-freehand) by the template engine — see
+    # ``agent.template`` and ``agent.tool_source``.
+    content_source: Optional[ExternalContent] = None
+    # Whether the framework-nuts-and-bolts per-tool mounts belong in
+    # the compose file (and the worktree symlink). External flavors
+    # ship self-contained content and mount nothing.
+    mounts_nuts: bool = True
 
 
 _OPENCODE_CONFIG_DIRNAME = ".opencode"
@@ -272,11 +314,11 @@ _QWEN_LEGACY_FRAMEWORK_SETTINGS_MOUNT = _mount(
     "${OCF_LOCAL_FRAMEWORK_PATH}/framework-config/qwen/qwen-settings.json:"
     "/home/${REMOTE_USER}/.qwen/settings.json"
 )
-# The system layer binds INTO the volume-backed DSH_HOME: dsh 0.3
-# composes $DSH_HOME/cordis.patch.yml (provider route + default model)
-# for every profile, and the named dsh-home volume carries the mutable
-# state (profiles/, sessions/, logs/). File binds over a volume mount
-# are applied after it by mount ordering.
+# The system layer file the acp-sandbox router passes to every child
+# session before the project patch (later wins): dsh 0.3 composes
+# $DSH_HOME/cordis.patch.yml (provider route + default model). The
+# root process's DSH_HOME is its default home (~/.dsh in the
+# container), so one file bind covers the whole layer chain.
 _DSH_HOME_PATCH_MOUNT = (
     "${OCF_GLOBAL_CONFIG_PATH:-/dev/null}:/home/${REMOTE_USER}/.dsh/cordis.patch.yml"
 )
@@ -390,8 +432,8 @@ QWEN_TOOL_SPEC = ToolSpec(
     model_env_stack=True,
 )
 
-DSH_TOOL_SPEC = ToolSpec(
-    name="dsh",
+DSH_FREEHAND_TOOL_SPEC = ToolSpec(
+    name="dsh-freehand",
     binary="dsh",
     config_dirname=_DSH_CONFIG_DIRNAME,
     # The dsh launcher stops collecting its own flags at the first
@@ -415,17 +457,23 @@ DSH_TOOL_SPEC = ToolSpec(
         dockerfile_snippet=_DSH_DOCKERFILE_INSTALL,
         build_args=("OCF_AGENT_VERSION",),
     ),
+    # DSH_HOME stays pinned to /home/${REMOTE_USER}/.dsh: that is where
+    # the system-layer file binds land, and the acp-sandbox router
+    # reads the user's home patch from $DSH_HOME (root process env,
+    # inherited) to pass it to every child. What is GONE vs the retired
+    # in-tree flavor is the dsh-home named volume: children get their
+    # own DSH_HOME under <repo>/.dsh/state (on the project mount) from
+    # the router, and the root's own state rides the runtime_data bind
+    # at /home/${REMOTE_USER}.
     compose_env_fragment=_env_line("DSH_HOME", "/home/${REMOTE_USER}/.dsh"),
     compose_mount_fragment="\n".join(
         [
             _mount(_DSH_HOME_PATCH_MOUNT),
             _mount(_DSH_AUTH_MOUNT),
-            _nuts_mount("common", _DSH_CONFIG_DIRNAME),
-            _nuts_mount("dsh", _DSH_CONFIG_DIRNAME),
         ]
     ),
     env_template_fragment=(
-        "OCF_AGENT_TOOL=dsh\n"
+        "OCF_AGENT_TOOL=dsh-freehand\n"
         "OCF_GLOBAL_CONFIG_PATH={{OCF_GLOBAL_CONFIG_PATH}}\n"
         "OCF_GLOBAL_AUTH_PATH={{OCF_GLOBAL_AUTH_PATH}}\n"
         "# Provider keys for the system layer's apiKeyEnv references\n"
@@ -446,20 +494,41 @@ DSH_TOOL_SPEC = ToolSpec(
     context_files=("AGENTS.md", "CLAUDE.md"),
     auth_base="home",
     acp=AcpSpec(
-        # The root process: profile composed from the stock acp bridge,
-        # patched so the acp-sandbox router replaces it. Paths are
+        # The root process: the stock acp bridge row is disabled by the
+        # project-layer root.patch.yml, which mounts the acp-sandbox
+        # router from the materialized tool content. Paths are
         # cwd-relative (the container working_dir is the project root;
         # dsh resolves patch paths against the process cwd), which
         # keeps the args free of host-specific absolutes.
-        args=("--profile", "ocf-dsh", "--patch", ".dsh/root.patch.yml"),
+        args=("acp", "--patch", ".dsh/root.patch.yml"),
         unsupported_remediation="",
     ),
+    content_source=ExternalContent(
+        git_spec="git@github.com:dzharikhin/dsh-freehand.git",
+        paths=(
+            "AGENTS.md",
+            "cordis.patch.yml",
+            "package.json",
+            "promoted.txt",
+            "root.patch.yml",
+            "plugins",
+        ),
+        gitignore_extra=(
+            # dsh-freehand runtime state: child DSH_HOME, session
+            # store, logs, registry, the control-socket pointer.
+            "state/",
+            # pnpm promotions (pnpm add) write the lockfile beside
+            # node_modules/.
+            "pnpm-lock.yaml",
+        ),
+    ),
+    mounts_nuts=False,
 )
 
 SUPPORTED_TOOLS: Dict[str, ToolSpec] = {
     OPENCODE_TOOL_SPEC.name: OPENCODE_TOOL_SPEC,
     QWEN_TOOL_SPEC.name: QWEN_TOOL_SPEC,
-    DSH_TOOL_SPEC.name: DSH_TOOL_SPEC,
+    DSH_FREEHAND_TOOL_SPEC.name: DSH_FREEHAND_TOOL_SPEC,
 }
 
 DEFAULT_TOOL = "opencode"
@@ -506,7 +575,7 @@ def get_tool_spec(name: str) -> ToolSpec:
     """Return the ToolSpec for a tool name.
 
     Args:
-        name: tool identifier ("opencode" | "qwen" | "dsh").
+        name: tool identifier ("opencode" | "qwen" | "dsh-freehand").
 
     Returns:
         The frozen ToolSpec for the requested tool.
