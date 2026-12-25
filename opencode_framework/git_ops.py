@@ -218,6 +218,85 @@ def make_initial_commit(
     return result.returncode == 0, result.stderr.strip()
 
 
+def head_commit(cwd: Optional[Path] = None) -> Optional[str]:
+    """Full SHA of the current HEAD commit (fail-open).
+
+    Args:
+        cwd: Repository or worktree to query.
+
+    Returns:
+        Full commit SHA, or None when HEAD is unborn or git failed.
+    """
+    result = run_git_command(["rev-parse", "HEAD"], cwd=cwd)
+    if result.returncode == 0:
+        sha = result.stdout.strip()
+        return sha or None
+    return None
+
+
+def commit_exists(commit: str, cwd: Optional[Path] = None) -> bool:
+    """Check that a revision resolves to an existing commit (fail-open).
+
+    Args:
+        commit: Revision string (full or abbreviated SHA).
+        cwd: Repository to resolve the revision in.
+
+    Returns:
+        True when the revision resolves to a commit object.
+    """
+    result = run_git_command(
+        ["rev-parse", "--verify", "--quiet", f"{commit}^{{commit}}"],
+        cwd=cwd,
+    )
+    return result.returncode == 0
+
+
+def read_file_at_commit(
+    commit: str,
+    pathspec: str,
+    cwd: Optional[Path] = None,
+) -> Optional[str]:
+    """Read a blob's text content at a commit (fail-open).
+
+    Args:
+        commit: Revision string the blob is read from.
+        pathspec: Repo-relative path of the blob.
+        cwd: Repository containing the commit.
+
+    Returns:
+        Blob text content, or None when the blob does not exist at the
+        commit or git failed.
+    """
+    result = run_git_command(["show", f"{commit}:{pathspec}"], cwd=cwd)
+    if result.returncode != 0:
+        return None
+    return result.stdout
+
+
+def list_files_at_commit(
+    commit: str,
+    pathspec: str,
+    cwd: Optional[Path] = None,
+) -> List[str]:
+    """List blob paths under a pathspec at a commit (fail-open).
+
+    Args:
+        commit: Revision string to list the tree of.
+        pathspec: Repo-relative directory prefix (no trailing slash).
+        cwd: Repository containing the commit.
+
+    Returns:
+        Repo-relative blob paths, sorted; empty on git failure.
+    """
+    result = run_git_command(
+        ["ls-tree", "-r", "--name-only", commit, "--", pathspec],
+        cwd=cwd,
+    )
+    if result.returncode != 0:
+        return []
+    return sorted(line for line in result.stdout.splitlines() if line.strip())
+
+
 def setup_config_worktree(
     repo_root: Path,
     branch_name: str,

@@ -1,11 +1,12 @@
 """Configuration file generation (.env, .gitignore)."""
 
 import os
+from pathlib import Path
 from typing import Optional
 
 from opencode_framework.agent.layers import (
     discover_global_layer,
-    ensure_project_layer,
+    framework_auth_stub_reference,
     framework_stub_reference,
 )
 from opencode_framework.agent.registry import get_tool_spec
@@ -49,7 +50,6 @@ class ConfigFilesGenerator(FileGenerator):
         """Generate all configuration files."""
         self._generate_env_file(ctx)
         self._generate_gitignore(ctx)
-        ensure_project_layer(get_tool_spec(ctx.agent_tool), ctx.config_dir)
 
     @staticmethod
     def _generate_env_file(ctx: GenerationContext) -> None:
@@ -67,23 +67,36 @@ class ConfigFilesGenerator(FileGenerator):
             spec, framework_repo_path=settings.framework_repo_path
         )
         stub_ref = framework_stub_reference(spec, settings.framework_repo_path)
+        auth_stub_ref = framework_auth_stub_reference(
+            spec, settings.framework_repo_path
+        )
 
         global_config_path = layer.global_path
+        if global_config_path is None and not spec.global_config_is_dir:
+            # File-slot tools (qwen, dsh) fall back to the framework
+            # config stub so the slot always holds a valid file; a
+            # directory slot (opencode) has no stub to stand in.
+            global_config_path = stub_ref
         global_auth_path: Optional[str] = None
         if spec.auth_relpath is not None:
             if spec.mirror_host_auth:
-                global_auth_path = layer.auth_path or stub_ref
-                if layer.auth_path is None and stub_ref is not None and layer.stub_path:
-                    _ensure_owner_only(layer.stub_path)
+                global_auth_path = layer.auth_path or auth_stub_ref
+                if layer.auth_path is None and auth_stub_ref is not None:
+                    auth_stub_fs_path: Optional[Path] = None
+                    if settings.framework_repo_path:
+                        auth_stub_fs_path = Path(settings.framework_repo_path).joinpath(
+                            "framework-config",
+                            *(spec.auth_stub_relpath or spec.stub_relpath),
+                        )
+                    if auth_stub_fs_path:
+                        _ensure_owner_only(str(auth_stub_fs_path))
             else:
                 # opencode (v2) never mirrors the host auth file: v2
                 # copies a legacy auth.json once into its sandbox
                 # credential store, persisting credentials there and
                 # outranking env-provided keys. The empty stub keeps
                 # the copy a no-op, so auth stays env-only.
-                global_auth_path = stub_ref
-        elif global_config_path is None:
-            global_config_path = stub_ref
+                global_auth_path = auth_stub_ref
 
         env_content = TemplateHandler.render_env_template(
             global_config_path=global_config_path or "",

@@ -272,6 +272,7 @@ class ComposeGenerator(FileGenerator):
             *managed_volume_entries,
             *security_lines,
             *spec.legacy_env_lines,
+            *spec.legacy_mount_lines,
             DOCKER_HOST_ENV_LINE,
             TESTCONTAINERS_RYUK_ENV_LINE,
             SSH_AGENT_MOUNT_LINE,

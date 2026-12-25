@@ -33,7 +33,8 @@ opencode_framework/
 ├── agent/               # PART 2: agent tool integration
 │   ├── registry.py      # ToolSpec registry (opencode | qwen | dsh)
 │   ├── discovery.py     # Config directory discovery + OCF_AGENT_TOOL cross-check
-│   └── layers.py        # .env tool sections, project stubs, stub fallbacks
+│   ├── layers.py        # .env tool sections, global-layer stub fallbacks
+│   └── template.py      # Project-template sync: materialize/drift/three-way merge
 ├── sandbox/             # PART 1: tool-agnostic sandbox
 │   ├── devcontainer.py  # devcontainer.json + Dockerfile image build
 │   ├── compose.py       # docker-compose generation + reconciliation
@@ -110,14 +111,22 @@ All commands require a valid framework repository (installed via
   excluded, fail-open on git errors) is a hard error unless `--allow-dirty`.
   A bare interactive opencode launch appends `--standalone` (v2: a private
   server that dies with the client; `ToolSpec.tui_args`, skipped when the
-  user passes args after `--`).
+  user passes args after `--`). dsh's ACP mode runs the root router:
+  `dsh --profile ocf-dsh --patch .dsh/root.patch.yml` (the acp-sandbox
+  router spawns one child dsh per editor session; per-postfix volume
+  names give every container its own `DSH_HOME`, so concurrent roots
+  never collide on session profiles).
 - `ocframework reconfigure [--tool <t>] [--same]` — reconcile features/env
   (host mirror paths, `GRADLE_OPTS`, the v2 auth-stub pin, the `models`
-  feature's model-stack values), re-render the
+  feature's model-stack values), sync the project template into the
+  config worktree (three-way merge against the locked template commit;
+  user wins conflicts; the lock advances only on a complete merge),
+  re-render the
   Dockerfile-generating `initializeCommand` from current framework code
   (migrating legacy keys such as `docker-in-docker:2`, swapping legacy
-  agent install feature keys and stripping legacy agent env lines like
-  the pre-v2 `OPENCODE_TUI_CONFIG`), rebuild the image only when necessary
+  agent install feature keys and stripping legacy agent env/mount lines
+  like the pre-v2 `OPENCODE_TUI_CONFIG` or the pre-template qwen
+  framework-settings mount), rebuild the image only when necessary
   (devcontainer.json changed during the reconcile, or the cached image is
   missing; runtime-only changes — ports, `.env`, compose — keep the image,
   decision in `_image_rebuild_reason`), update the cache on rebuild,
@@ -125,6 +134,8 @@ All commands require a valid framework repository (installed via
   Prompts are interactive-TTY only; `--same` forces non-interactive.
   Upstream drift (newer base image, agent `latest` release) is not
   detected — `launch --force` forces a fresh build.
+- `ocframework diff [--tool <t>]` — preview the project-template merge
+  read-only (per-file outcomes; nothing is written).
 - `ocframework --version` — version and configuration status.
 
 Multiple harnesses coexist — one per tool (`.opencode/`, `.qwen/`, `.dsh/`),
@@ -161,13 +172,30 @@ starts without rebuilds, persistent dependency caches via named volumes.
    `{{AGENT_MOUNTS}}`, `{{SERVICE_NAME}}`/`{{ENTRYPOINT}}`, build args).
 2. **Agent integration** (`opencode_framework/agent/`) — `registry.py`
    holds one ToolSpec per tool (opencode, qwen, dsh); `layers.py` wires the
-   config layers global < framework < project (+ env, CLI args).
+   config layers global < project (+ env, CLI args); `template.py` is the
+   project-template sync engine (three-way merge, user wins conflicts).
 3. **Nuts-and-bolts** (repo content
    `framework-nuts-and-bolts/{common,opencode,qwen,dsh}/`) — snippet
    library; `common/` + the active tool's folder are mounted read-only into
    the config dir.
 
 See [vision.md](vision.md).
+
+### Project Template Layering
+
+There is no framework config layer at runtime: `framework-config/<tool>/`
+holds (a) `project-template/` — the default project-layer content,
+materialized into the config worktree at `init` (only-if-missing) and
+three-way merged by `reconfigure` against the locked template commit, and
+(b) global-layer stubs (auth). Layers: **global** (host, read-only
+mounts) < **project** (the config worktree, mandatory — launch refuses a
+harness without `.ocf-template.lock`) < dsh's native **session** layer
+(per-session profiles under the `DSH_HOME` volume). The lock file
+`.ocf-template.lock` stores one `framework_commit` SHA; base content is
+reconstructed via `git show` from the framework repo, a lost SHA degrades
+to additive-only merging. Conflicts resolve to the user's version and are
+reported — the framework never commits (it prints a suggested commit
+command after a sync). `ocframework diff` previews the merge read-only.
 
 ### Environment Variable Taxonomy
 
@@ -240,8 +268,11 @@ Read-only mounts:
   which would both persist credentials and outrank env-provided keys;
   credentials are env-only and `integration.connect` is denied in the
   framework config, so provider logins from inside the sandbox fail);
-  qwen — `~/.qwen/settings.json`; dsh — `~/.dsh/settings.yaml` +
-  `~/.dsh/.credentials.yaml` (global if present, else framework stubs /
+  qwen — `~/.qwen/settings.json` (injected as qwen's
+  `QWEN_CODE_SYSTEM_DEFAULTS_PATH`); dsh — `~/.dsh/cordis.patch.yml`
+  (system layer: provider route + default model) and
+  `~/.dsh/.credentials.yaml`, bind-mounted into the volume-backed
+  container `DSH_HOME` (host file if present, else framework stubs /
   `/dev/null`).
 - External framework plugins: the opencode `ocf-cost-guard` plugin lives
   in its own repo (github:dzharikhin/ocf-cost-guard-plugin) and is
@@ -260,9 +291,11 @@ Read-write mounts:
 All tools authenticate via the env layer (opencode: provider env keys,
 e.g. `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`/`OPENAI_BASE_URL`, `ZAI_TOKEN`;
 qwen: `DASHSCOPE_API_KEY` or `OPENAI_API_KEY` + `OPENAI_BASE_URL`; dsh:
-`DEEPSEEK_API_KEY` and friends); dsh's credentials store must be
-owner-only (mode 0600) and `DSH_HOME` sits
-inside the read-write `runtime_data` home so profiles/sessions persist.
+the system layer's `apiKeyEnv` references — the shipped stub composes
+the zai route, so `ZAI_TOKEN`); dsh's credentials store must be
+owner-only (mode 0600) and `DSH_HOME` is a managed named volume
+(`dsh-home-<repo>`, suffixed per ACP postfix) holding profiles, sessions
+and logs, with the system-layer files bind-mounted over it read-only.
 
 ### Docker Feature (Docker engine, two modes)
 

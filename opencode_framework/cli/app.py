@@ -36,6 +36,19 @@ from opencode_framework.agent.registry import (
     ToolSpec,
     managed_volume_name,
 )
+from opencode_framework.agent.template import (
+    ACTION_ADDED,
+    ACTION_FAST_FORWARD,
+    ACTION_HELD,
+    ACTION_MERGED,
+    ACTION_REMOVED,
+    TEMPLATE_LOCK_NAME,
+    SyncReport,
+    has_project_template,
+    materialize,
+    read_template_lock,
+    sync,
+)
 from opencode_framework.config import discover_global_settings, host_ssh_dir_path
 from opencode_framework.exceptions import PortAllocationError
 from opencode_framework.generators.documentation import DocumentationGenerator
@@ -389,6 +402,34 @@ def _select_launch_target(
     raise typer.Exit(1)
 
 
+def _materialize_project_layer(spec: ToolSpec, config_dir: Path) -> None:
+    """Materialize the project template into a freshly generated worktree.
+
+    Silent no-op when the tool ships no project template or the
+    framework repo is unknown; otherwise prints the per-file outcome.
+    Missing template files are written (only-if-missing); existing
+    files are never touched. The lock is written when the worktree
+    matches the current template exactly.
+
+    Args:
+        spec: ToolSpec of the tool being initialized.
+        config_dir: Freshly generated config worktree directory.
+    """
+    framework_repo = _framework_repo_path()
+    if framework_repo is None or not has_project_template(framework_repo, spec):
+        return
+    report = materialize(framework_repo, spec, config_dir)
+    typer.echo(f"Project template for {spec.name}:")
+    _echo_sync_report(report)
+    if any(
+        warning.startswith("some project files differ") for warning in report.warnings
+    ):
+        typer.secho(
+            "Remediation: run 'ocframework reconfigure' to merge the differing files.",
+            fg=typer.colors.YELLOW,
+        )
+
+
 def _require_clean_config(
     config_dir: Path,
     spec: ToolSpec,
@@ -439,6 +480,98 @@ def _require_clean_config(
         f"Remediation: commit, stash or discard them in {spec.config_dirname}/ "
         "(any convenient way) and re-run launch — or pass --allow-dirty "
         "to launch anyway.",
+        fg=typer.colors.YELLOW,
+        err=True,
+    )
+    raise typer.Exit(1)
+
+
+def _framework_repo_path() -> Optional[Path]:
+    """Resolve the framework repository root (None when unknown)."""
+    repo = discover_global_settings().framework_repo_path
+    return Path(repo) if repo else None
+
+
+def _echo_sync_report(report: SyncReport) -> None:
+    """Print one template sync/drift report to the console.
+
+    Green for content-changing outcomes, yellow for user-zone keeps,
+    red for held files; warnings go to stderr in yellow.
+
+    Args:
+        report: SyncReport from materialize/sync.
+    """
+    colors = {
+        ACTION_ADDED: typer.colors.GREEN,
+        ACTION_FAST_FORWARD: typer.colors.GREEN,
+        ACTION_MERGED: typer.colors.GREEN,
+        ACTION_REMOVED: typer.colors.GREEN,
+        ACTION_HELD: typer.colors.RED,
+    }
+    for entry in report.files:
+        line = f"  {entry.relpath}: {entry.action}"
+        if entry.detail:
+            line += f" ({entry.detail})"
+        typer.secho(line, fg=colors.get(entry.action, typer.colors.WHITE))
+    for warning in report.warnings:
+        typer.secho(f"Warning: {warning}", fg=typer.colors.YELLOW, err=True)
+
+
+def _sync_project_layer(config_dir: Path, spec: ToolSpec) -> None:
+    """Merge the current project template into a config worktree.
+
+    Silent no-op when the tool ships no project template or the
+    framework repo is unknown; otherwise prints the per-file outcome
+    and a commit hint when content changed. Never commits: the user
+    reviews and commits the worktree changes themselves.
+
+    Args:
+        config_dir: Selected config worktree directory.
+        spec: ToolSpec of the selected tool.
+    """
+    framework_repo = _framework_repo_path()
+    if framework_repo is None or not has_project_template(framework_repo, spec):
+        return
+    typer.echo(f"Syncing project template into {spec.config_dirname}/...")
+    report = sync(framework_repo, spec, config_dir, apply=True)
+    typer.echo(f"Project template for {spec.name}:")
+    _echo_sync_report(report)
+    if report.changed:
+        typer.echo(
+            f"Commit when reviewed, e.g.: git -C {spec.config_dirname} add -A "
+            f"&& git -C {spec.config_dirname} commit -m "
+            f"'ocframework: template {spec.name} sync'"
+        )
+
+
+def _validate_project_layer(config_dir: Path, spec: ToolSpec) -> None:
+    """Refuse to launch when the mandatory project layer is missing.
+
+    Applies only when the tool ships a project template; a harness
+    initialized before the template mechanism exists draws a
+    reconfigure remediation instead of launching without the layer.
+
+    Args:
+        config_dir: Selected config worktree directory.
+        spec: ToolSpec of the selected tool.
+
+    Raises:
+        typer.Exit: When the project layer lock is absent.
+    """
+    framework_repo = _framework_repo_path()
+    if framework_repo is None or not has_project_template(framework_repo, spec):
+        return
+    if read_template_lock(config_dir) is not None:
+        return
+    typer.secho(
+        f"Error: {spec.config_dirname}/ has no project layer "
+        f"('{TEMPLATE_LOCK_NAME}' missing).",
+        fg=typer.colors.RED,
+        err=True,
+    )
+    typer.secho(
+        "Remediation: run 'ocframework reconfigure' to materialize and "
+        "sync the project layer.",
         fg=typer.colors.YELLOW,
         err=True,
     )
@@ -601,6 +734,8 @@ def init(
     typer.echo(f"Generating {spec.config_dirname}/ directory...")
     orchestrator = GenerationOrchestrator()
     orchestrator.generate(repo_path, wizard_result, docker_caps=docker_caps)
+
+    _materialize_project_layer(spec, config_dir)
 
     if "ssh" in wizard_result.optional_features and not host_ssh_dir_path(True):
         typer.secho(
@@ -1933,7 +2068,8 @@ def launch(
     existing container with that name is removed first, so reusing a
     postfix replaces the previous session. All launch chatter moves to
     stderr; stdout carries only the protocol stream. --server conflicts
-    with --acp, and dsh (Web UI based) has no ACP mode. Configured port
+    with --acp, and dsh's ACP mode runs the root router (each editor
+    session becomes a dedicated child dsh process). Configured port
     mappings are published as in a plain launch (--service-ports); their
     host ports are fixed, so concurrent sessions of the same tool conflict,
     and launch fails fast with a clear error when a port is already taken.
@@ -1997,6 +2133,8 @@ def launch(
         raise typer.Exit(1)
 
     config_dir, spec = _select_launch_target(repo_root, tool, env_file, env_vars)
+
+    _validate_project_layer(config_dir, spec)
 
     _require_clean_config(config_dir, spec, repo_root, allow_dirty)
 
@@ -2532,9 +2670,12 @@ def reconfigure(
     """Reconfigure an existing framework harness interactively.
 
     Prompts for devcontainer feature changes (docker/python/nodejs/java/ssh,
-    Maven/Gradle for Java) and port mappings, reconciles devcontainer.json,
-    .env and docker-compose.yaml, and removes the tool's existing container
-    (never starts one) so the next launch picks up the new configuration.
+    Maven/Gradle for Java), reconciles devcontainer.json,
+    .env and docker-compose.yaml, syncs the project template into the
+    config worktree (three-way merge against the locked template
+    commit; the user wins conflicts), and removes the tool's existing
+    container (never starts one) so the next launch picks up the new
+    configuration.
     The image rebuild is conditional: it runs only when devcontainer.json
     changed during the reconcile or the cached image is gone — runtime-only
     changes (ports, .env, compose) keep the existing image. Feature prompts
@@ -2578,6 +2719,8 @@ def reconfigure(
             err=True,
         )
         raise typer.Exit(1)
+
+    _sync_project_layer(config_dir, spec)
 
     env_path = config_dir / ".env"
     global_env_path = expected_global_env_path(spec)
@@ -2690,6 +2833,56 @@ def reconfigure(
         typer.echo(f"Image kept: {image_id}")
     typer.echo("Run 'ocframework launch' to start a session.")
     _echo_usage_commands(spec.name, config_dir, env=final_env)
+
+
+@app.command()
+def diff(
+    tool: Optional[str] = typer.Option(
+        None,
+        "--tool",
+        help=(
+            "Agent CLI tool to inspect (opencode | qwen | dsh); "
+            "auto-detected when omitted"
+        ),
+    ),
+) -> None:
+    """Preview project-template drift without applying it.
+
+    Computes the same three-way merge 'ocframework reconfigure' would
+    apply (current template vs the locked template commit vs the
+    config worktree) and prints the per-file outcome. Nothing is
+    written: worktree files and the template lock stay untouched.
+    """
+    cwd = Path.cwd()
+
+    repo_root = get_repo_root(cwd)
+    if repo_root is None:
+        typer.secho(
+            "Error: Current directory is not inside a Git working tree",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(1)
+
+    if repo_root != cwd.resolve():
+        typer.secho(
+            "Error: Current directory is not the repository root. "
+            f"Run from: {repo_root}",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(1)
+
+    config_dir, spec = _select_launch_target(repo_root, tool, None, None, same=True)
+
+    framework_repo = _framework_repo_path()
+    if framework_repo is None or not has_project_template(framework_repo, spec):
+        typer.echo(f"Tool '{spec.name}' ships no project template; nothing to diff.")
+        return
+
+    report = sync(framework_repo, spec, config_dir, apply=False)
+    typer.echo(f"Project template drift for {spec.config_dirname}/ (read-only):")
+    _echo_sync_report(report)
 
 
 if __name__ == "__main__":

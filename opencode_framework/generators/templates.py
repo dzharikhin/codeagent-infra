@@ -340,10 +340,10 @@ _README_SECTIONS: Dict[str, Dict[str, str]] = {
             "| Global | host `~/.config/opencode/`, mounted read-only "
             "(config dir incl. the `cli.json` terminal-settings base layer "
             "and `.env` with provider API keys) |\n"
-            "| Framework | framework-config mounted at "
-            "`/opt/ocframework/config` (`OPENCODE_CONFIG`) |\n"
             "| Project | this `.opencode/` worktree (`.env`, compose, "
-            "nuts-and-bolts) |\n"
+            "`config.json` — materialized from the framework's "
+            "project-template and yours to edit; `ocframework reconfigure` "
+            "merges template updates, your edits win) |\n"
             "\n"
             "### Credentials\n"
             "\n"
@@ -472,9 +472,10 @@ _README_SECTIONS: Dict[str, Dict[str, str]] = {
             "|---|---|\n"
             "| Global | host `~/.qwen/settings.json`, injected as "
             "`QWEN_CODE_SYSTEM_DEFAULTS_PATH` |\n"
-            "| Framework | framework `qwen-settings.json` mounted at "
-            "`~/.qwen/settings.json` in the container |\n"
-            "| Project | this `.qwen/` worktree (`settings.json`) |\n"
+            "| Project | this `.qwen/` worktree (`settings.json` — "
+            "materialized from the framework's project-template and yours "
+            "to edit; `ocframework reconfigure` merges template updates, "
+            "your edits win) |\n"
             "\n"
             "qwen has no auth file: API keys (`DASHSCOPE_API_KEY`, or "
             "`OPENAI_API_KEY` + `OPENAI_BASE_URL`) are provided via the env "
@@ -541,19 +542,23 @@ _README_SECTIONS: Dict[str, Dict[str, str]] = {
         "models": (
             "### Available Models\n"
             "\n"
-            "dsh takes credentials from the environment: set "
-            "`DEEPSEEK_API_KEY` in this `.dsh/.env`, in the host "
-            "`~/.dsh/.env` (merged as lowest-priority launch env), or "
-            "pass it with `launch -e`. Provider and model entries live "
-            "in `settings.yaml` (`apiKeyEnv` credential refs; the "
-            "`llm-pi-ai` section registers custom providers). The "
-            "model-stack env vars (`OCF_MAIN_MODEL`, `OCF_BUILD_MODEL`, "
-            "`OCF_SMALL_MODEL`) are not wired for dsh (the `models` "
-            "feature prompt is hidden for this tool).\n"
+            "dsh takes credentials from the environment: set the "
+            "provider key (e.g. `ZAI_TOKEN` for the shipped zai route) "
+            "in this `.dsh/.env`, in the host `~/.dsh/.env` (merged as "
+            "lowest-priority launch env), or pass it with `launch -e`. "
+            "Provider and model entries live in the system layer "
+            "(`~/.dsh/cordis.patch.yml` or its framework stub: "
+            "`apiKeyEnv` credential refs; `llm-pi-ai` provider rows "
+            "register routes, `agent-default-model` pins the default). "
+            "The model-stack env vars (`OCF_MAIN_MODEL`, "
+            "`OCF_BUILD_MODEL`, `OCF_SMALL_MODEL`) are not wired for "
+            "dsh (the `models` feature prompt is hidden for this "
+            "tool).\n"
         ),
         "install": (
-            "Node.js 22 + `npm install -g @deepseek-ai/dsh` in the "
-            "Dockerfile, version-pinned via the `OCF_AGENT_VERSION` build arg."
+            "Node.js 24 + `npm install -g @deepseek-ai/dsh pnpm@10` and "
+            "`ripgrep` in the Dockerfile, version-pinned via the "
+            "`OCF_AGENT_VERSION` build arg."
         ),
         "config_layers": (
             "## Configuration Layers\n"
@@ -562,27 +567,31 @@ _README_SECTIONS: Dict[str, Dict[str, str]] = {
             "\n"
             "| Layer | Location |\n"
             "|---|---|\n"
-            "| Global | host `~/.dsh/settings.yaml` and "
-            "`~/.dsh/.credentials.yaml`, mounted read-only at `~/.dsh/*` "
-            "in the container; host `~/.dsh/.env` merged as "
-            "lowest-priority launch env (an env `DEEPSEEK_API_KEY` wins "
-            "over the credentials store) |\n"
-            "| Framework | framework-config mounted at "
-            "`/opt/ocframework/config` (the `dsh/web-bind-all.patch.yml` "
-            "overlay) and `framework-nuts-and-bolts/{common,dsh}` under "
-            "`.dsh/` |\n"
-            "| Project | this `.dsh/` worktree (`.env`, compose, "
-            "`runtime_data/` = container home, so container `~/.dsh` "
-            "profiles/sessions persist) |\n"
+            "| Global | host `~/.dsh/cordis.patch.yml` (provider route + "
+            "default model), `~/.dsh/.credentials.yaml` and `~/.dsh/.env`, "
+            "bind-mounted read-only into the volume-backed container "
+            "`DSH_HOME`; framework stubs stand in when the host files are "
+            "missing |\n"
+            "| Project | this `.dsh/` worktree: `cordis.patch.yml` "
+            "(materialized from the framework's project-template and yours "
+            "to edit; `ocframework reconfigure` merges template updates, "
+            "your edits win) and `root.patch.yml` (the ACP router wiring) |\n"
+            "| Session | per-session profiles under the `DSH_HOME` volume: "
+            "every ACP session is its own dsh child process, so "
+            "`plugin_manager` installs live only in that session |\n"
             "\n"
+        ),
+        "credentials": (
             "Saving settings or keys through the in-container Web UI "
-            "fails against the read-only mounts - edit "
-            "`~/.dsh/settings.yaml` on the host instead; dsh "
-            "hot-reloads it. The credentials document must be "
-            "owner-only (mode 0600): the framework stub is fixed up at "
-            "`init`, so re-run `ocframework init --force --tool dsh` (or "
-            "`chmod 600` the stub) if dsh reports a credentials file "
-            "readable beyond its owner after a fresh framework clone.\n"
+            "fails against the read-only mounts - edit the system layer "
+            "on the host instead: `~/.dsh/cordis.patch.yml` (provider "
+            "route, default model) and `~/.dsh/.credentials.yaml` "
+            "(must be owner-only, mode 0600; the framework stub is "
+            "fixed up at `init`). Provider keys come from the "
+            "environment: put them in this `.dsh/.env`, in the host "
+            "`~/.dsh/.env`, or pass with `launch -e` - every variable "
+            "reaches the container and is inherited by session "
+            "children.\n"
         ),
         "serve": (
             "## Run the Web UI\n"
@@ -611,11 +620,15 @@ _README_SECTIONS: Dict[str, Dict[str, str]] = {
         "acp": (
             "## Editor Integration (ACP)\n"
             "\n"
-            "dsh has no ACP/stdio mode - the Web UI is its interactive "
-            "surface for external clients:\n"
+            "ACP runs a root dsh whose ACP bridge is the acp-sandbox\n"
+            "router (see `.dsh/root.patch.yml`): every editor session\n"
+            "becomes a dedicated child dsh process with its own profile,\n"
+            "so session-scoped plugin installs never leak between\n"
+            "sessions and project-layer edits reach only future\n"
+            "sessions:\n"
             "\n"
             "```sh\n"
-            "{{LAUNCH_COMMAND}} --server\n"
+            "{{LAUNCH_COMMAND}} --acp <postfix>\n"
             "```\n"
         ),
         "docs": (
@@ -877,6 +890,18 @@ class TemplateHandler:
                 f"{data_root_target}"
             )
 
+        # dsh composes its system layer inside a volume-backed DSH_HOME:
+        # the named volume carries the mutable state (profiles/,
+        # sessions/, logs/) and the system-layer file binds in the
+        # agent mount fragment land over it (mount ordering by target
+        # depth). Per-postfix volume names give every ACP container its
+        # own DSH_HOME, so concurrent roots never collide on profiles.
+        if tool == "dsh":
+            additional_volume_mounts += (
+                f"\n      - {managed_volume_name('dsh-home', repo_name, tool)}:"
+                "/home/${REMOTE_USER}/.dsh"
+            )
+
         if host_ssh_dir_path("ssh" in (optional_features or [])) and ssh_files:
             additional_volume_mounts += "".join(
                 f"\n{ssh_file_mount_line(rel)}" for rel in ssh_files
@@ -903,6 +928,8 @@ class TemplateHandler:
                 volume_keys.extend(managed_volume_keys("m2", repo_name, tool))
             if "gradle" in tools:
                 volume_keys.extend(managed_volume_keys("gradle", repo_name, tool))
+        if tool == "dsh":
+            volume_keys.extend(managed_volume_keys("dsh-home", repo_name, tool))
 
         top_level_volumes_section = ""
         if volume_keys:

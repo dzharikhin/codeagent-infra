@@ -486,11 +486,11 @@ class TestLaunchCommands:
             == "ocframework launch --tool qwen --acp <postfix>"
         )
 
-    def test_acp_command_falls_back_to_server_for_dsh(self):
-        """dsh has no ACP mode; docs point at the Web UI instead."""
+    def test_acp_command_for_dsh(self):
+        """dsh ACP is the primary surface (root router)."""
         assert (
             DocumentationGenerator.get_launch_commands("dsh")["acp"]
-            == "ocframework launch --tool dsh --server"
+            == "ocframework launch --tool dsh --acp <postfix>"
         )
 
 
@@ -579,7 +579,7 @@ class TestReadmeToolSections:
         """dsh README shows dsh serve/token/settings wording."""
         readme = self._render("dsh")
         assert "container port 3080" in readme
-        assert "DEEPSEEK_API_KEY" in readme
+        assert "ZAI_TOKEN" in readme
         assert "@deepseek-ai/dsh" in readme
         assert "?token=" in readme
         assert "no TUI" in readme
@@ -612,8 +612,8 @@ class TestReadmeToolSections:
 
         dsh_readme = self._render("dsh")
         assert "## Editor Integration (ACP)" in dsh_readme
-        assert "no ACP/stdio mode" in dsh_readme
-        assert "ocframework launch --server" in dsh_readme
+        assert "acp-sandbox" in dsh_readme
+        assert "--acp <postfix>" in dsh_readme
 
     def test_dsh_sections_exclude_other_tool_wording(self):
         """dsh README must not leak opencode/qwen-specific content."""
@@ -1076,14 +1076,20 @@ class TestDshConfigGeneration:
 
         compose_content = (dsh_dir / "docker-compose.yaml").read_text()
         assert "DSH_HOME=/home/${REMOTE_USER}/.dsh" in compose_content
+        # dsh 0.3 system layer: the home patch (provider route + default
+        # model) binds over the volume-backed DSH_HOME.
         assert (
             "- ${OCF_GLOBAL_CONFIG_PATH:-/dev/null}:"
-            "/home/${REMOTE_USER}/.dsh/settings.yaml:ro" in compose_content
+            "/home/${REMOTE_USER}/.dsh/cordis.patch.yml:ro" in compose_content
         )
         assert (
             "- ${OCF_GLOBAL_AUTH_PATH:-/dev/null}:"
             "/home/${REMOTE_USER}/.dsh/.credentials.yaml:ro" in compose_content
         )
+        # The volume-backed DSH_HOME carries profiles/sessions/logs and
+        # gets per-postfix names in ACP mode (key name interpolation).
+        assert "dsh-home-" in compose_content
+        assert "${OCF_SESSION_SUFFIX:-}" in compose_content
         assert 'command: ""' in compose_content
 
     def test_opencode_compose_keeps_empty_default_command(self, tmp_path: Path):
@@ -1157,10 +1163,17 @@ class TestAuthStubPermissions:
     @staticmethod
     def _framework_repo_with_stub(tmp_path: Path) -> Path:
         framework_repo = tmp_path / "framework"
-        stub = framework_repo.joinpath("framework-config", *DSH_TOOL_SPEC.stub_relpath)
-        stub.parent.mkdir(parents=True)
-        stub.write_text("{}\n")
-        stub.chmod(0o644)
+        stubs = framework_repo / "framework-config" / "dsh" / "stubs"
+        stubs.mkdir(parents=True)
+        credentials_stub = stubs / (
+            DSH_TOOL_SPEC.auth_stub_relpath[-1]
+            if DSH_TOOL_SPEC.auth_stub_relpath
+            else DSH_TOOL_SPEC.stub_relpath[-1]
+        )
+        credentials_stub.write_text("{}\n")
+        credentials_stub.chmod(0o644)
+        config_stub = stubs / DSH_TOOL_SPEC.stub_relpath[-1]
+        config_stub.write_text("{}\n")
         return framework_repo
 
     def test_stub_hardened_when_wired_as_auth_fallback(

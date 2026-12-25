@@ -231,8 +231,11 @@ class TestDshSpec:
     def test_dockerfile_snippet_installs_dsh(self):
         snippet = DSH_TOOL_SPEC.install.dockerfile_snippet
         assert snippet is not None
-        assert "deb.nodesource.com/node_22.x" in snippet
-        assert "npm install -g @deepseek-ai/dsh@${OCF_AGENT_VERSION}" in snippet
+        # dsh 0.3 engines require Node 24+; pnpm serves project-layer
+        # plugin installs and ripgrep backs the shell-only FreeHand set.
+        assert "deb.nodesource.com/node_24.x" in snippet
+        assert "npm install -g @deepseek-ai/dsh@${OCF_AGENT_VERSION} pnpm@10" in snippet
+        assert "ripgrep" in snippet
 
     def test_compose_env_pins_dsh_home(self):
         assert (
@@ -242,15 +245,41 @@ class TestDshSpec:
     def test_global_layer_shape(self):
         assert DSH_TOOL_SPEC.global_config_base == "home"
         assert DSH_TOOL_SPEC.global_config_is_dir is False
-        assert DSH_TOOL_SPEC.global_config_relpath == (".dsh", "settings.yaml")
+        # dsh 0.3 composes the home patch (provider route + default
+        # model) for every profile — the system layer slot.
+        assert DSH_TOOL_SPEC.global_config_relpath == (".dsh", "cordis.patch.yml")
         assert DSH_TOOL_SPEC.auth_relpath == (".dsh", ".credentials.yaml")
 
-    def test_stub_relpath(self):
+    def test_stub_relpaths(self):
         assert DSH_TOOL_SPEC.stub_relpath == (
+            "dsh",
+            "stubs",
+            "stub-cordis.patch.yml",
+        )
+        assert DSH_TOOL_SPEC.auth_stub_relpath == (
             "dsh",
             "stubs",
             "stub-credentials.yaml",
         )
+
+    def test_acp_mode_runs_root_router(self):
+        """ACP is the primary dsh surface: the root process speaks ACP
+        through the acp-sandbox router patched over the stock bridge."""
+        assert DSH_TOOL_SPEC.acp.supported is True
+        assert DSH_TOOL_SPEC.acp.args == (
+            "--profile",
+            "ocf-dsh",
+            "--patch",
+            ".dsh/root.patch.yml",
+        )
+
+    def test_acp_patch_args_are_cwd_relative(self):
+        """The --patch path must stay cwd-relative (the container
+        working_dir is the project root): no host-specific absolutes."""
+        args = DSH_TOOL_SPEC.acp.args
+        patch = args[args.index("--patch") + 1]
+        assert patch.startswith(".dsh/")
+        assert "${" not in patch
 
     def test_context_files(self):
         assert DSH_TOOL_SPEC.context_files == ("AGENTS.md", "CLAUDE.md")
@@ -263,7 +292,7 @@ class TestComposeEnvFragment:
         fragment = OPENCODE_TOOL_SPEC.compose_env_fragment
         assert fragment == (
             "      - OPENCODE_CONFIG="
-            "${OCF_REMOTE_FRAMEWORK_CONFIG_PATH}/opencode/config.json"
+            "${OCF_LOCAL_REPO_ROOT:-${PWD}}/.opencode/config.json"
         )
 
     def test_opencode_fragment_has_no_step_limits(self):
@@ -275,11 +304,15 @@ class TestComposeEnvFragment:
     def test_opencode_fragment_has_no_tui_config(self):
         assert "OPENCODE_TUI_CONFIG=" not in OPENCODE_TOOL_SPEC.compose_env_fragment
 
-    def test_opencode_legacy_env_line_is_the_tui_entry(self):
-        (legacy,) = OPENCODE_TOOL_SPEC.legacy_env_lines
-        assert legacy == (
+    def test_opencode_legacy_env_lines_are_tui_and_framework_config(self):
+        legacy_tui, legacy_config = OPENCODE_TOOL_SPEC.legacy_env_lines
+        assert legacy_tui == (
             "      - OPENCODE_TUI_CONFIG="
             "${OCF_REMOTE_FRAMEWORK_CONFIG_PATH}/opencode/tui.json"
+        )
+        assert legacy_config == (
+            "      - OPENCODE_CONFIG="
+            "${OCF_REMOTE_FRAMEWORK_CONFIG_PATH}/opencode/config.json"
         )
 
     def test_qwen_fragment_sets_system_defaults_path(self):
@@ -309,16 +342,26 @@ class TestComposeMountFragment:
         assert "${OCF_GLOBAL_CONFIG_PATH:-/dev/null}" in fragment
         assert "/opencode:ro" in fragment
 
-    def test_qwen_mounts_global_and_framework_settings(self):
+    def test_qwen_mounts_global_settings_only(self):
+        """The framework settings file mount is gone: the project layer
+        (worktree settings.json) replaces the container-global file."""
         fragment = QWEN_TOOL_SPEC.compose_mount_fragment
         assert "/opt/ocframework/global/qwen-settings.json:ro" in fragment
-        assert "/home/${REMOTE_USER}/.qwen/settings.json:ro" in fragment
+        assert "framework-config/qwen/qwen-settings.json" not in fragment
+        assert "/home/${REMOTE_USER}/.qwen/settings.json:ro" not in fragment
 
-    def test_dsh_mounts_settings_and_credentials_read_only(self):
+    def test_qwen_legacy_mount_line_is_stripped_on_reconcile(self):
+        """The removed framework settings mount is the exact line the
+        reconciler strips from pre-template harnesses."""
+        (legacy_mount,) = QWEN_TOOL_SPEC.legacy_mount_lines
+        assert "framework-config/qwen/qwen-settings.json" in legacy_mount
+        assert legacy_mount.endswith(":ro")
+
+    def test_dsh_mounts_home_patch_and_credentials_read_only(self):
         fragment = DSH_TOOL_SPEC.compose_mount_fragment
         assert (
             "${OCF_GLOBAL_CONFIG_PATH:-/dev/null}:"
-            "/home/${REMOTE_USER}/.dsh/settings.yaml:ro" in fragment
+            "/home/${REMOTE_USER}/.dsh/cordis.patch.yml:ro" in fragment
         )
         assert (
             "${OCF_GLOBAL_AUTH_PATH:-/dev/null}:"
@@ -391,11 +434,10 @@ class TestAcpSpec:
         assert QWEN_TOOL_SPEC.acp.args == ("--acp",)
         assert QWEN_TOOL_SPEC.acp.supported is True
 
-    def test_dsh_has_no_acp_mode(self):
-        assert DSH_TOOL_SPEC.acp.args == ()
-        assert DSH_TOOL_SPEC.acp.supported is False
-        assert "--server" in DSH_TOOL_SPEC.acp.unsupported_remediation
-        assert "Web UI" in DSH_TOOL_SPEC.acp.unsupported_remediation
+    def test_dsh_acp_mode_supported(self):
+        """dsh 0.3 speaks ACP: the root router replaces the stock bridge."""
+        assert DSH_TOOL_SPEC.acp.supported is True
+        assert DSH_TOOL_SPEC.acp.unsupported_remediation == ""
 
     def test_acp_spec_is_frozen(self):
         with pytest.raises(dataclasses.FrozenInstanceError):

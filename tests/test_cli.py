@@ -13,12 +13,29 @@ import pytest
 import typer
 
 from opencode_framework.agent.registry import DSH_TOOL_SPEC, OPENCODE_TOOL_SPEC
+from opencode_framework.agent.template import read_template_lock
 from opencode_framework.cli.app import (
     _build_image,
     _parse_image_name_from_build_json,
     _per_tool_image_tag,
 )
 from opencode_framework.exceptions import PortAllocationError
+
+
+@pytest.fixture(autouse=True)
+def _no_project_template(monkeypatch):
+    """Disable the project-layer machinery for CLI wiring tests.
+
+    The real framework repo (editable install) ships project templates,
+    which would make launch's mandatory-project-layer validation and
+    reconfigure's template sync fire on the synthetic harnesses these
+    tests build. Tests exercising the template machinery monkeypatch
+    ``_framework_repo_path`` back to a fixture repo themselves.
+    """
+    import importlib
+
+    app_module = importlib.import_module("opencode_framework.cli.app")
+    monkeypatch.setattr(app_module, "_framework_repo_path", lambda: None)
 
 
 def run_cli(args: list[str] | None = None) -> subprocess.CompletedProcess:
@@ -301,6 +318,12 @@ class TestLaunchCommand:
 
         (tmp_path / ".opencode").mkdir()
         (tmp_path / ".opencode" / ".env").write_text("OCF_AGENT_TOOL=opencode\n")
+        # The real framework repo ships an opencode project template, so
+        # launch's mandatory-project-layer check fires before the
+        # devcontainer.json check this test targets; satisfy it.
+        (tmp_path / ".opencode" / ".ocf-template.lock").write_text(
+            '{"framework_commit": "0"}\n'
+        )
 
         result = subprocess.run(
             [sys.executable, "-m", "opencode_framework", "launch"],
@@ -1968,8 +1991,8 @@ class TestLaunchAcp:
         assert "init --force" in result.output
         assert captured == []
 
-    def test_acp_rejected_for_dsh(self, tmp_path: Path, monkeypatch):
-        """dsh has no ACP mode: hard error with a --server remediation."""
+    def test_acp_supported_for_dsh(self, tmp_path: Path, monkeypatch):
+        """dsh ACP mode runs the root router command; no remediation."""
         self._setup_repo(tmp_path, tool="dsh")
         app_module, captured, _, _, _ = self._patch_launch_deps(
             monkeypatch, tmp_path, tool="dsh"
@@ -1977,10 +2000,13 @@ class TestLaunchAcp:
 
         result = self._invoke(app_module, ["launch", "--acp", "zed"])
 
-        assert result.exit_code == 1
-        assert "does not support ACP mode" in result.output
-        assert "--server" in result.output
-        assert captured == []
+        assert result.exit_code == 0
+        assert "does not support ACP mode" not in result.output
+        assert captured  # the docker compose run happened
+        run_args = captured[0] if isinstance(captured[0], list) else []
+        assert "--profile" in run_args
+        assert "ocf-dsh" in run_args
+        assert ".dsh/root.patch.yml" in run_args
 
     def test_acp_rejects_server_combination(self, tmp_path: Path, monkeypatch):
         """--acp and --server are mutually exclusive."""
@@ -3950,3 +3976,166 @@ class TestLaunchSshMounts:
         assert result.exit_code == 0
         assert "SSH: ~/.ssh mounted read-only (1 file(s))" in result.output
         assert "agent forwarded" not in result.output
+
+
+class TestProjectLayer:
+    """Tests for the mandatory project layer (template materialize/sync).
+
+    These tests monkeypatch ``_framework_repo_path`` to a fixture
+    framework repo shipping an opencode project template, overriding the
+    autouse disable fixture.
+    """
+
+    TEMPLATE_CONFIG = '{"model": "glm-5.3"}\n'
+
+    @pytest.fixture
+    def framework_repo(self, tmp_path: Path) -> Path:
+        """Framework repo shipping an opencode project template."""
+        import subprocess as sp
+
+        repo = tmp_path / "framework-repo"
+        repo.mkdir()
+        template = repo / "framework-config" / "opencode" / "project-template"
+        template.mkdir(parents=True)
+        (template / "config.json").write_text(self.TEMPLATE_CONFIG)
+        for args in (
+            ["init"],
+            ["config", "user.email", "test@example.com"],
+            ["config", "user.name", "Test"],
+            ["add", "-A"],
+            ["-c", "commit.gpgsign=false", "commit", "-m", "t"],
+        ):
+            sp.run(["git", *args], cwd=repo, check=True, capture_output=True)
+        return repo
+
+    @pytest.fixture
+    def harness(self, tmp_path: Path) -> Path:
+        """A minimal opencode config worktree (no lock)."""
+        config = tmp_path / ".opencode"
+        config.mkdir()
+        (config / "docker-compose.yaml").write_text(
+            "services:\n  opencode:\n    container_name: ocf_repo\n"
+        )
+        (config / ".env").write_text("REMOTE_USER=root\nOCF_AGENT_TOOL=opencode\n")
+        return config
+
+    def _patch_repo(self, monkeypatch, framework_repo: Path) -> None:
+        import importlib
+
+        app_module = importlib.import_module("opencode_framework.cli.app")
+        monkeypatch.setattr(app_module, "_framework_repo_path", lambda: framework_repo)
+        return app_module
+
+    def test_validate_hard_errors_without_lock(
+        self, tmp_path, monkeypatch, framework_repo, harness
+    ):
+        app_module = self._patch_repo(monkeypatch, framework_repo)
+        with pytest.raises(typer.Exit):
+            app_module._validate_project_layer(harness, OPENCODE_TOOL_SPEC)
+
+    def test_validate_passes_with_lock(
+        self, tmp_path, monkeypatch, framework_repo, harness
+    ):
+        app_module = self._patch_repo(monkeypatch, framework_repo)
+        (harness / ".ocf-template.lock").write_text('{"framework_commit": "0"}\n')
+        app_module._validate_project_layer(harness, OPENCODE_TOOL_SPEC)
+
+    def test_validate_noop_without_template(self, tmp_path, monkeypatch, harness):
+        app_module = self._patch_repo(monkeypatch, tmp_path)  # no template
+        app_module._validate_project_layer(harness, OPENCODE_TOOL_SPEC)
+
+    def test_sync_materializes_and_hints_commit(
+        self, tmp_path, monkeypatch, framework_repo, harness, capsys
+    ):
+        app_module = self._patch_repo(monkeypatch, framework_repo)
+        app_module._sync_project_layer(harness, OPENCODE_TOOL_SPEC)
+        out = capsys.readouterr().out
+        assert "config.json: added" in out
+        assert "git -C .opencode add -A" in out
+        assert (harness / "config.json").read_text() == self.TEMPLATE_CONFIG
+        assert read_template_lock(harness) is not None
+
+    def test_sync_noop_without_template(self, tmp_path, monkeypatch, harness, capsys):
+        app_module = self._patch_repo(monkeypatch, tmp_path)  # no template
+        app_module._sync_project_layer(harness, OPENCODE_TOOL_SPEC)
+        assert capsys.readouterr().out == ""
+
+    def test_reconfigure_syncs_project_layer(
+        self, tmp_path, monkeypatch, framework_repo, harness
+    ):
+        """``reconfigure`` runs the template sync (materializes the layer)."""
+
+        app_module = self._patch_repo(monkeypatch, framework_repo)
+        monkeypatch.setattr(
+            app_module,
+            "validate_runtime_context",
+            lambda cwd, config_dirname, repo_root=None: (True, ""),
+        )
+        monkeypatch.setattr(app_module, "get_repo_root", lambda cwd: tmp_path)
+        monkeypatch.setattr(app_module, "load_env_with_overrides", lambda **kw: {})
+        monkeypatch.setattr(app_module, "build_docker_env", lambda env, ctx: {})
+        monkeypatch.setattr(app_module, "load_image_id", lambda d: None)
+        monkeypatch.setattr(app_module, "_build_image", lambda *a, **kw: "sha256:fake")
+        monkeypatch.setattr(app_module, "save_image_id", lambda *a, **kw: None)
+        monkeypatch.setattr(
+            app_module,
+            "update_features",
+            lambda *a, **kw: None,
+        )
+        # Surgical patches: leave the real subprocess.run intact so the
+        # template sync's git operations (HEAD lookup, git show) work.
+        monkeypatch.setattr(
+            app_module, "_detect_docker_caps_or_exit", lambda *a, **kw: (False, "root")
+        )
+        monkeypatch.setattr(app_module, "_get_container_status", lambda *a, **kw: None)
+        monkeypatch.setattr(app_module, "_image_rebuild_reason", lambda *a, **kw: None)
+        monkeypatch.chdir(tmp_path)
+
+        from typer.testing import CliRunner
+
+        result = CliRunner().invoke(app_module.app, ["reconfigure", "--same"])
+        assert result.exit_code == 0, result.output
+        assert (harness / "config.json").read_text() == self.TEMPLATE_CONFIG
+        assert read_template_lock(harness) is not None
+
+    def test_diff_reports_drift_without_writing(
+        self, tmp_path, monkeypatch, framework_repo, harness
+    ):
+        app_module = self._patch_repo(monkeypatch, framework_repo)
+        app_module._sync_project_layer(harness, OPENCODE_TOOL_SPEC)
+        # Template drifts after the lock was written.
+        template_config = (
+            framework_repo
+            / "framework-config"
+            / "opencode"
+            / "project-template"
+            / "config.json"
+        )
+        template_config.write_text('{"model": "glm-5.4"}\n')
+        import subprocess as sp
+
+        sp.run(
+            ["git", "add", "-A"],
+            cwd=framework_repo,
+            check=True,
+            capture_output=True,
+        )
+        sp.run(
+            ["git", "-c", "commit.gpgsign=false", "commit", "-m", "drift"],
+            cwd=framework_repo,
+            check=True,
+            capture_output=True,
+        )
+        import importlib
+
+        app_module = importlib.import_module("opencode_framework.cli.app")
+        monkeypatch.setattr(app_module, "get_repo_root", lambda cwd: tmp_path)
+        monkeypatch.chdir(tmp_path)
+
+        from typer.testing import CliRunner
+
+        result = CliRunner().invoke(app_module.app, ["diff", "--tool", "opencode"])
+        assert result.exit_code == 0, result.output
+        assert "fast-forward" in result.output
+        # Read-only: the worktree file and the lock are untouched.
+        assert (harness / "config.json").read_text() == self.TEMPLATE_CONFIG

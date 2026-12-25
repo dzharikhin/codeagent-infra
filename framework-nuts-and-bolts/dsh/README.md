@@ -4,13 +4,17 @@ Read-only snippet library for the **dsh** (DeepSeek Harness) agent,
 mounted together with `common/` into the container at
 `.dsh/framework-nuts-and-bolts/`.
 
-This directory is intentionally minimal: it exists so the read-only
-compose mount resolves on a fresh init. Intended future contents mirror
-the `qwen/` folder:
+## Layout
 
-- `commands/` — prompt/command fragments (e.g. store-plan, init parts)
-  assembled into dsh profiles.
-- `mcp/` — MCP server configuration snippets for `settings.yaml`.
+- `plugins/acp-sandbox/` — the ACP session router. The root dsh
+  process (started by `ocframework launch --tool dsh --acp <postfix>`,
+  wired by `.dsh/root.patch.yml`) replaces its stock in-process ACP
+  bridge with this plugin: every `session/new` spawns a dedicated
+  child dsh process with its own profile under `$DSH_HOME` and the
+  project's `cordis.patch.yml`, so plugin installs stay session-scoped
+  and project-layer edits reach only future sessions. `session/load`
+  (chat reopen) translates to spawning a child and issuing
+  `session/resume`; permission requests relay child → root → editor.
 
 Nothing here is rewritten by the framework; edit the files (on the
 framework side) and the next launch picks them up.

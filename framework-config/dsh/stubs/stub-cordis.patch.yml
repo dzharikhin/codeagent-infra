@@ -1,0 +1,17 @@
+# Framework stub for the system layer ($DSH_HOME/cordis.patch.yml):
+# the provider route and default model every profile under this
+# DSH_HOME composes. Replace with your own ~/.dsh/cordis.patch.yml to
+# change the provider — the key itself never enters configuration
+# files: apiKeyEnv resolves from the environment at request time (put
+# ZAI_TOKEN in ~/.dsh/.env or the harness .env).
+- insert:
+    - id: llm-pi-ai-zai
+      name: '@deepseek-ai/dsh-llm-pi-ai/provider'
+      config:
+        provider: zai
+        apiKeyEnv: ZAI_TOKEN
+
+- id: agent-default-model
+  config:
+    provider: zai
+    model: glm-5.3
