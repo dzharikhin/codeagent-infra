@@ -43,6 +43,7 @@ class GenerationOrchestrator:
                 (rootless outer daemon detection result)
         """
         config_dir = repo_root / get_tool_spec(wizard_result.agent_tool).config_dirname
+        spec = get_tool_spec(wizard_result.agent_tool)
 
         if not config_dir.exists():
             config_dir.mkdir(parents=True, exist_ok=True)
@@ -72,12 +73,20 @@ class GenerationOrchestrator:
         (runtime_data / ".cache").mkdir(exist_ok=True)
         (runtime_data / ".local" / "share").mkdir(parents=True, exist_ok=True)
         (runtime_data / ".local" / "state").mkdir(parents=True, exist_ok=True)
+        # Tool-requested runtime_data subdirs (spec.runtime_data_subdirs):
+        # Docker creates missing bind-target parents as root, which the
+        # agent user cannot write into (dsh-freehand's root process
+        # keeps its profile state under $DSH_HOME, i.e. inside the
+        # runtime_data bind at /home/${REMOTE_USER}); pre-creating the
+        # directory here — init runs as the user — keeps it
+        # agent-writable.
+        for subdir in spec.runtime_data_subdirs:
+            (runtime_data / subdir).mkdir(parents=True, exist_ok=True)
 
         # Create symlink to framework-nuts-and-bolts (tools that mount
         # the nuts dirs only; external flavors ship self-contained
         # content and mount nothing)
         framework_repo_path = ctx.global_settings.framework_repo_path
-        spec = get_tool_spec(ctx.agent_tool)
         if framework_repo_path and spec.mounts_nuts:
             nuts_and_bolts_src = Path(framework_repo_path) / "framework-nuts-and-bolts"
             nuts_and_bolts_link = config_dir / "framework-nuts-and-bolts"

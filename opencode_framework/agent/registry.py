@@ -229,6 +229,13 @@ class ToolSpec:
     # tool repository (dsh-freehand) by the template engine — see
     # ``agent.template`` and ``agent.tool_source``.
     content_source: Optional[ExternalContent] = None
+    # Subdirectories of the config worktree's runtime_data bind
+    # (mounted at /home/${REMOTE_USER}) the tool needs pre-created at
+    # init. Docker creates missing bind-target parents as root, which
+    # the agent user cannot write into (dsh-freehand's root process
+    # writes its profile state under $DSH_HOME); pre-creating them at
+    # init — running as the user — keeps them agent-writable.
+    runtime_data_subdirs: Tuple[str, ...] = ()
     # Whether the framework-nuts-and-bolts per-tool mounts belong in
     # the compose file (and the worktree symlink). External flavors
     # ship self-contained content and mount nothing.
@@ -274,6 +281,12 @@ _DSH_DOCKERFILE_INSTALL = (
     "    && apt-get update \\\n"
     "    && apt-get install -y --no-install-recommends nodejs \\\n"
     "    && npm install -g @deepseek-ai/dsh@${OCF_AGENT_VERSION} pnpm@10 \\\n"
+    # dsh-freehand's meter plugin resolves zod from the running dsh
+    # installation's node_modules root (dirname^4 of the dsh entry);
+    # a global npm install keeps dsh's zod nested under
+    # @deepseek-ai/dsh/node_modules, so this top-level alias makes the
+    # resolution land on dsh's own zod — deterministic, no version drift.
+    "    && ln -s @deepseek-ai/dsh/node_modules/zod /usr/lib/node_modules/zod \\\n"
     "    && apt-get purge -y gnupg \\\n"
     "    && apt-get autoremove -y \\\n"
     "    && rm -rf /var/lib/apt/lists/*"
@@ -522,6 +535,7 @@ DSH_FREEHAND_TOOL_SPEC = ToolSpec(
             "pnpm-lock.yaml",
         ),
     ),
+    runtime_data_subdirs=(".dsh",),
     mounts_nuts=False,
 )
 

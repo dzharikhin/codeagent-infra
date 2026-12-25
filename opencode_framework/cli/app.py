@@ -650,16 +650,21 @@ def _echo_template_drift(config_dir: Path, spec: ToolSpec) -> None:
     The same three-way merge ``reconfigure`` would apply (current
     template vs the locked template commit vs the config worktree),
     per-file; nothing is written. The source repo is resolved without
-    cloning: a missing external source downgrades the section to a
-    note instead of an error (diff is read-only).
+    cloning: a missing source downgrades the section to a note
+    instead of an error (diff is read-only).
     """
     source_repo, notes = _template_source_repo(spec, allow_clone=False)
     if source_repo is None:
         _echo_source_notes(notes)
-        typer.echo(
-            f"Tool '{spec.name}' source unavailable; template drift "
-            "not computed (reconfigure resolves it)."
-        )
+        if spec.content_source is None:
+            typer.echo(
+                f"Framework repo unknown; template drift for {spec.name} not computed."
+            )
+        else:
+            typer.echo(
+                f"Tool '{spec.name}' source not resolved locally; template "
+                "drift not computed (reconfigure resolves it)."
+            )
         return
     if not has_project_template(source_repo, spec):
         typer.echo(f"Tool '{spec.name}' ships no project template; nothing to diff.")
@@ -2759,7 +2764,11 @@ def launch(
             continue
         run_cmd.extend(["--env", f"{key}={value}"])
 
-    run_cmd.append(spec.binary)
+    # The compose SERVICE is spec.name; the container command follows
+    # (the entrypoint provides the binary). opencode/qwen have
+    # name == binary, but dsh-freehand does not — the service is the
+    # tool name, never the binary.
+    run_cmd.append(spec.name)
     if server_host_port is not None:
         run_cmd.extend(spec.serve.serve_args)
     elif acp:

@@ -1687,3 +1687,46 @@ class TestNutsSymlink:
         assert not (config_dir / "framework-nuts-and-bolts").exists()
         # The runtime_data scaffold is still there.
         assert (config_dir / "runtime_data").is_dir()
+
+
+class TestRuntimeDataSubdirs:
+    """Spec-requested runtime_data subdirs are pre-created (Docker's
+    bind-target parents are root-owned; the agent user must own its
+    DSH_HOME path)."""
+
+    def test_dsh_freehand_dsh_home_pre_created(self, tmp_path: Path):
+        from opencode_framework.generators.orchestrator import GenerationOrchestrator
+        from opencode_framework.wizard import WizardResult
+
+        repo_root = tmp_path / "proj"
+        repo_root.mkdir()
+        (repo_root / ".dsh").mkdir()
+        orchestrator = GenerationOrchestrator()
+        orchestrator.generate(
+            repo_root,
+            WizardResult(
+                branch_name="codeagent-test",
+                optional_features=[],
+                agent_tool="dsh-freehand",
+            ),
+        )
+        assert (repo_root / ".dsh" / "runtime_data" / ".dsh").is_dir()
+
+    def test_opencode_creates_no_extra_subdirs(self, tmp_path: Path):
+        from opencode_framework.generators.orchestrator import GenerationOrchestrator
+        from opencode_framework.wizard import WizardResult
+
+        repo_root = tmp_path / "proj"
+        repo_root.mkdir()
+        (repo_root / ".opencode").mkdir()
+        orchestrator = GenerationOrchestrator()
+        orchestrator.generate(
+            repo_root,
+            WizardResult(
+                branch_name="codeagent-test",
+                optional_features=[],
+                agent_tool="opencode",
+            ),
+        )
+        runtime = (repo_root / ".opencode" / "runtime_data").iterdir()
+        assert sorted(p.name for p in runtime) == [".cache", ".local"]

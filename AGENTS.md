@@ -372,7 +372,12 @@ binds land there and the router reads the home patch from it), but
 there is no dsh-home named volume: session state lives in the
 gitignored `<config>/state/` on the project mount (each ACP session
 child owns its `DSH_HOME` there — profiles, sessions, logs and the
-router's control socket).
+router's control socket). The root process writes its own profile
+state under `$DSH_HOME`, i.e. inside the runtime_data bind at
+`/home/${REMOTE_USER}`: `init` pre-creates `runtime_data/.dsh/`
+(`ToolSpec.runtime_data_subdirs`) because Docker creates missing
+bind-target parents as root — a directory the agent user (vscode in
+standard mode) could never write into.
 
 ### Docker Feature (Docker engine, two modes)
 

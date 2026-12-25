@@ -2389,7 +2389,9 @@ class TestLaunchToolSpec:
         assert "qwen serve will be available at http://127.0.0.1:5000" in result.output
 
     def test_dsh_bare_launch_runs_bare_binary(self, tmp_path: Path, monkeypatch):
-        """Plain dsh launch runs bare `dsh` (documented usage-error dead end)."""
+        """Plain dsh-freehand launch targets the compose service (the
+        tool name); the bare `dsh` binary comes from the entrypoint
+        (documented usage-error dead end)."""
         self._setup_repo(tmp_path, service="dsh-freehand")
         app_module, captured = self._patch_launch_deps(
             monkeypatch, tmp_path, {"OCF_AGENT_TOOL": "dsh-freehand"}
@@ -2399,7 +2401,9 @@ class TestLaunchToolSpec:
 
         assert result.exit_code == 0
         assert len(captured) == 1
-        assert captured[0][-1] == "dsh"
+        # The service is the tool name, never the binary (compose run
+        # resolves the service; the entrypoint supplies `dsh`).
+        assert captured[0][-1] == "dsh-freehand"
         assert "--publish" not in captured[0]
 
     def test_dsh_server_command_and_port(self, tmp_path: Path, monkeypatch):
@@ -2417,7 +2421,7 @@ class TestLaunchToolSpec:
         assert "5000:3080" in publish_pairs
         tail = cmd[-7:]
         assert tail == [
-            "dsh",
+            "dsh-freehand",
             "web",
             "--patch",
             "/opt/ocframework/config/dsh/web-bind-all.patch.yml",
@@ -2425,6 +2429,7 @@ class TestLaunchToolSpec:
             "--port",
             "3080",
         ]
+        # The service is the tool name; the entrypoint supplies `dsh`.
 
     def test_dsh_server_generates_no_token(self, tmp_path: Path, monkeypatch):
         """dsh manages its own one-time URL token; the framework injects none."""

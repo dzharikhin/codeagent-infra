@@ -241,6 +241,16 @@ class TestDshFreehandSpec:
         assert "npm install -g @deepseek-ai/dsh@${OCF_AGENT_VERSION} pnpm@10" in snippet
         assert "ripgrep" in snippet
 
+    def test_dockerfile_snippet_aliases_dsh_zod(self):
+        """dsh-freehand's meter plugin resolves zod from the dsh
+        installation's node_modules root; the alias keeps the
+        resolution landing on dsh's own (nested) zod."""
+        snippet = DSH_FREEHAND_TOOL_SPEC.install.dockerfile_snippet
+        assert (
+            "ln -s @deepseek-ai/dsh/node_modules/zod /usr/lib/node_modules/zod"
+            in snippet
+        )
+
     def test_compose_env_pins_dsh_home_without_volume(self):
         """DSH_HOME stays pinned to the system-layer bind location
         (the router reads the user's home patch from $DSH_HOME of the
