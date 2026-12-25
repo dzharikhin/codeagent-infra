@@ -297,6 +297,36 @@ def list_files_at_commit(
     return sorted(line for line in result.stdout.splitlines() if line.strip())
 
 
+def changed_files_between(
+    from_commit: str,
+    to_commit: str,
+    pathspec: str,
+    cwd: Optional[Path] = None,
+) -> List[str]:
+    """List paths that differ between two commits under a pathspec.
+
+    Compares the two commits' trees (ancestry is irrelevant), covering
+    additions, modifications and deletions; commits that touch nothing
+    under the pathspec yield an empty list.
+
+    Args:
+        from_commit: Baseline revision.
+        to_commit: Target revision.
+        pathspec: Repo-relative directory prefix (no trailing slash).
+        cwd: Repository containing both revisions.
+
+    Returns:
+        Repo-relative changed paths; empty on git failure (fail-open).
+    """
+    result = run_git_command(
+        ["diff", "--name-only", from_commit, to_commit, "--", pathspec],
+        cwd=cwd,
+    )
+    if result.returncode != 0:
+        return []
+    return [line for line in result.stdout.splitlines() if line.strip()]
+
+
 def setup_config_worktree(
     repo_root: Path,
     branch_name: str,

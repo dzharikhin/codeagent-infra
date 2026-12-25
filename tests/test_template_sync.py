@@ -21,6 +21,7 @@ from opencode_framework.agent.template import (
     materialize,
     read_template_lock,
     sync,
+    template_staleness,
     write_template_lock,
 )
 
@@ -448,6 +449,47 @@ class TestDrift:
         assert before == after
 
 
+class TestTemplateStaleness:
+    """Launch-time staleness detection: framework template vs the lock."""
+
+    def test_fresh_after_materialize(self, framework_repo: Path, config_dir: Path):
+        spec = get_tool_spec("opencode")
+        materialize(framework_repo, spec, config_dir)
+        assert template_staleness(framework_repo, spec, config_dir) is None
+
+    def test_stale_when_template_changed(self, framework_repo: Path, config_dir: Path):
+        spec = get_tool_spec("opencode")
+        materialize(framework_repo, spec, config_dir)
+        _update_template(framework_repo, "config.json", '{"model": "new"}\n')
+        staleness = template_staleness(framework_repo, spec, config_dir)
+        assert staleness is not None
+        assert staleness.changed_files == ["config.json"]
+        assert staleness.locked_commit != staleness.head_commit
+
+    def test_silent_when_framework_moved_without_template_changes(
+        self, framework_repo: Path, config_dir: Path
+    ):
+        spec = get_tool_spec("opencode")
+        materialize(framework_repo, spec, config_dir)
+        _commit_all(framework_repo, "unrelated empty commit")
+        assert template_staleness(framework_repo, spec, config_dir) is None
+
+    def test_silent_when_lock_sha_lost(self, framework_repo: Path, config_dir: Path):
+        spec = get_tool_spec("opencode")
+        materialize(framework_repo, spec, config_dir)
+        _update_template(framework_repo, "config.json", '{"model": "new"}\n')
+        write_template_lock(config_dir, "0" * 40)
+        assert template_staleness(framework_repo, spec, config_dir) is None
+
+    def test_silent_without_lock(self, framework_repo: Path, config_dir: Path):
+        spec = get_tool_spec("opencode")
+        assert template_staleness(framework_repo, spec, config_dir) is None
+
+    def test_silent_without_template(self, tmp_path: Path, config_dir: Path):
+        spec = get_tool_spec("opencode")
+        assert template_staleness(tmp_path, spec, config_dir) is None
+
+
 class TestGitOpsHelpers:
     def test_read_file_at_commit(self, framework_repo: Path):
         from opencode_framework.git_ops import read_file_at_commit
@@ -484,3 +526,16 @@ class TestGitOpsHelpers:
         sha = _commit_all(framework_repo, "recommit")
         assert commit_exists(sha, framework_repo) is True
         assert commit_exists("0" * 40, framework_repo) is False
+
+    def test_changed_files_between(self, framework_repo: Path):
+        from opencode_framework.git_ops import changed_files_between
+
+        base = _commit_all(framework_repo, "base")
+        _update_template(framework_repo, "config.json", '{"x": 1}\n')
+        tip = _commit_all(framework_repo, "template change")
+        prefix = "framework-config/opencode/project-template"
+        assert changed_files_between(base, tip, prefix, framework_repo) == [
+            f"{prefix}/config.json"
+        ]
+        later = _commit_all(framework_repo, "empty commit")
+        assert changed_files_between(tip, later, prefix, framework_repo) == []

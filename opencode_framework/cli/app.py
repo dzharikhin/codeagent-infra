@@ -48,6 +48,7 @@ from opencode_framework.agent.template import (
     materialize,
     read_template_lock,
     sync,
+    template_staleness,
 )
 from opencode_framework.config import discover_global_settings, host_ssh_dir_path
 from opencode_framework.exceptions import PortAllocationError
@@ -576,6 +577,39 @@ def _validate_project_layer(config_dir: Path, spec: ToolSpec) -> None:
         err=True,
     )
     raise typer.Exit(1)
+
+
+def _warn_stale_project_template(config_dir: Path, spec: ToolSpec) -> None:
+    """Warn when the framework's template moved past the project lock.
+
+    Purely informational (fail-open, YELLOW): merging is the user's
+    call and ``reconfigure`` performs it. Silent when the tool ships no
+    template, the framework repo is unknown, the lock is missing or
+    undecodable (the mandatory-layer validation owns that hard error),
+    or the template content is identical at the locked and current
+    commits (framework commits outside the template tree do not count).
+
+    Args:
+        config_dir: Selected config worktree directory.
+        spec: ToolSpec of the selected tool.
+    """
+    framework_repo = _framework_repo_path()
+    if framework_repo is None or not has_project_template(framework_repo, spec):
+        return
+    staleness = template_staleness(framework_repo, spec, config_dir)
+    if staleness is None:
+        return
+    typer.secho(
+        f"Warning: framework templates for {spec.name} differ from the "
+        f"locked version ({staleness.locked_commit[:12]}): "
+        + ", ".join(staleness.changed_files),
+        fg=typer.colors.YELLOW,
+    )
+    typer.secho(
+        "Remediation: run 'ocframework diff' to preview, "
+        "'ocframework reconfigure' to merge (your edits win conflicts).",
+        fg=typer.colors.YELLOW,
+    )
 
 
 def _check_framework_repo() -> Optional[str]:
@@ -2135,6 +2169,8 @@ def launch(
     config_dir, spec = _select_launch_target(repo_root, tool, env_file, env_vars)
 
     _validate_project_layer(config_dir, spec)
+
+    _warn_stale_project_template(config_dir, spec)
 
     _require_clean_config(config_dir, spec, repo_root, allow_dirty)
 

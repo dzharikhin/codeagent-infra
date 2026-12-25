@@ -23,6 +23,7 @@ from typing import Dict, List, Optional, Tuple
 
 from opencode_framework.agent.registry import ToolSpec
 from opencode_framework.git_ops import (
+    changed_files_between,
     commit_exists,
     head_commit,
     list_files_at_commit,
@@ -44,6 +45,22 @@ ACTION_HELD = "held"
 
 # Sentinel for keys absent from a mapping during JSON merging.
 _MISSING = object()
+
+
+@dataclass
+class TemplateStaleness:
+    """Detected drift between the locked and current framework template.
+
+    Attributes:
+        locked_commit: Framework commit the template was applied from.
+        head_commit: Framework repo HEAD at check time.
+        changed_files: Template files that differ between the two
+            commits (worktree-relative paths, sorted).
+    """
+
+    locked_commit: str
+    head_commit: str
+    changed_files: List[str]
 
 
 @dataclass
@@ -389,6 +406,53 @@ def sync(
             f"-m 'ocframework: template {spec.name} sync'"
         )
     return report
+
+
+def template_staleness(
+    framework_repo: Path,
+    spec: ToolSpec,
+    config_dir: Path,
+) -> Optional[TemplateStaleness]:
+    """Check whether the framework's template moved past the project lock.
+
+    Compares the locked framework commit with the repo HEAD through
+    ``git diff <lock> <head> -- <template prefix>``, so framework
+    commits that do not touch the tool's template do not count as
+    drift. Fail-open: a missing lock, an unknown HEAD or a lost SHA
+    yield None (launch's mandatory-layer validation owns the
+    missing-lock hard error).
+
+    Args:
+        framework_repo: Framework repository root.
+        spec: ToolSpec of the selected tool.
+        config_dir: Config worktree directory carrying the lock.
+
+    Returns:
+        TemplateStaleness when the template content differs between the
+        locked and current commits; None when fresh or undecidable.
+    """
+    if not has_project_template(framework_repo, spec):
+        return None
+    head = head_commit(framework_repo)
+    if head is None:
+        return None
+    lock = read_template_lock(config_dir)
+    if lock is None or lock == head:
+        return None
+    if not commit_exists(lock, cwd=framework_repo):
+        return None
+    prefix = template_prefix(spec)
+    changed = changed_files_between(lock, head, prefix, framework_repo)
+    changed_files = sorted(
+        path[len(prefix) + 1 :] for path in changed if path.startswith(prefix + "/")
+    )
+    if not changed_files:
+        return None
+    return TemplateStaleness(
+        locked_commit=lock,
+        head_commit=head,
+        changed_files=changed_files,
+    )
 
 
 def _sync_file(

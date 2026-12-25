@@ -4098,6 +4098,57 @@ class TestProjectLayer:
         assert (harness / "config.json").read_text() == self.TEMPLATE_CONFIG
         assert read_template_lock(harness) is not None
 
+    def test_warn_stale_template_prints_warning(
+        self, tmp_path, monkeypatch, framework_repo, harness, capsys
+    ):
+        app_module = self._patch_repo(monkeypatch, framework_repo)
+        app_module._sync_project_layer(harness, OPENCODE_TOOL_SPEC)
+        # Template drifts after the lock was written.
+        template_config = (
+            framework_repo
+            / "framework-config"
+            / "opencode"
+            / "project-template"
+            / "config.json"
+        )
+        template_config.write_text('{"model": "glm-5.4"}\n')
+        import subprocess as sp
+
+        sp.run(
+            ["git", "add", "-A"],
+            cwd=framework_repo,
+            check=True,
+            capture_output=True,
+        )
+        sp.run(
+            ["git", "-c", "commit.gpgsign=false", "commit", "-m", "drift"],
+            cwd=framework_repo,
+            check=True,
+            capture_output=True,
+        )
+
+        app_module._warn_stale_project_template(harness, OPENCODE_TOOL_SPEC)
+
+        out = capsys.readouterr().out
+        assert "differ from the locked version" in out
+        assert "config.json" in out
+        assert "ocframework reconfigure" in out
+
+    def test_warn_stale_template_silent_when_fresh(
+        self, tmp_path, monkeypatch, framework_repo, harness, capsys
+    ):
+        app_module = self._patch_repo(monkeypatch, framework_repo)
+        app_module._sync_project_layer(harness, OPENCODE_TOOL_SPEC)
+        app_module._warn_stale_project_template(harness, OPENCODE_TOOL_SPEC)
+        assert "differ from the locked version" not in capsys.readouterr().out
+
+    def test_warn_stale_template_silent_without_framework_repo(
+        self, tmp_path, monkeypatch, harness, capsys
+    ):
+        app_module = self._patch_repo(monkeypatch, tmp_path)  # no template
+        app_module._warn_stale_project_template(harness, OPENCODE_TOOL_SPEC)
+        assert capsys.readouterr().out == ""
+
     def test_diff_reports_drift_without_writing(
         self, tmp_path, monkeypatch, framework_repo, harness
     ):

@@ -135,7 +135,12 @@ All commands require a valid framework repository (installed via
   Upstream drift (newer base image, agent `latest` release) is not
   detected — `launch --force` forces a fresh build.
 - `ocframework diff [--tool <t>]` — preview the project-template merge
-  read-only (per-file outcomes; nothing is written).
+  read-only (per-file outcomes; nothing is written). `launch` warns
+  (YELLOW) when the framework's template for the tool differs from the
+  locked template commit — a commit-level `git diff <lock> <head> --
+  <template prefix>`, so framework commits outside the template tree
+  stay silent; the missing-lock hard error comes earlier, from the
+  mandatory-layer validation.
 - `ocframework --version` — version and configuration status.
 
 Multiple harnesses coexist — one per tool (`.opencode/`, `.qwen/`, `.dsh/`),
@@ -195,7 +200,9 @@ harness without `.ocf-template.lock`) < dsh's native **session** layer
 reconstructed via `git show` from the framework repo, a lost SHA degrades
 to additive-only merging. Conflicts resolve to the user's version and are
 reported — the framework never commits (it prints a suggested commit
-command after a sync). `ocframework diff` previews the merge read-only.
+command after a sync). `ocframework diff` previews the merge read-only;
+`launch` warns (YELLOW) when the template content differs between the
+locked and current framework commits.
 
 ### Environment Variable Taxonomy
 
