@@ -168,7 +168,7 @@ class ComposeGenerator(FileGenerator):
             port_mappings: Desired port mappings, or None to leave ports as-is
             java_build_tools: Enabled Java build tools (e.g., ["maven"], ["gradle"]).
                 Empty/None mounts no build-tool volumes.
-            agent_tool: Agent tool name ("opencode" | "qwen" | "dsh")
+            agent_tool: Agent tool name ("opencode" | "qwen" | "dsh-freehand")
             docker_caps: Caps-mode selector for the docker feature
             ssh_files: Desired ssh-feature file allowlist (paths relative
                 to the host ~/.ssh), or None to leave the mounts as-is
@@ -272,6 +272,7 @@ class ComposeGenerator(FileGenerator):
             *managed_volume_entries,
             *security_lines,
             *spec.legacy_env_lines,
+            *spec.legacy_mount_lines,
             DOCKER_HOST_ENV_LINE,
             TESTCONTAINERS_RYUK_ENV_LINE,
             SSH_AGENT_MOUNT_LINE,

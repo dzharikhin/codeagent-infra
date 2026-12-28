@@ -340,10 +340,10 @@ _README_SECTIONS: Dict[str, Dict[str, str]] = {
             "| Global | host `~/.config/opencode/`, mounted read-only "
             "(config dir incl. the `cli.json` terminal-settings base layer "
             "and `.env` with provider API keys) |\n"
-            "| Framework | framework-config mounted at "
-            "`/opt/ocframework/config` (`OPENCODE_CONFIG`) |\n"
             "| Project | this `.opencode/` worktree (`.env`, compose, "
-            "nuts-and-bolts) |\n"
+            "`config.json` — materialized from the framework's "
+            "project-template and yours to edit; `ocframework reconfigure` "
+            "merges template updates, your edits win) |\n"
             "\n"
             "### Credentials\n"
             "\n"
@@ -472,9 +472,10 @@ _README_SECTIONS: Dict[str, Dict[str, str]] = {
             "|---|---|\n"
             "| Global | host `~/.qwen/settings.json`, injected as "
             "`QWEN_CODE_SYSTEM_DEFAULTS_PATH` |\n"
-            "| Framework | framework `qwen-settings.json` mounted at "
-            "`~/.qwen/settings.json` in the container |\n"
-            "| Project | this `.qwen/` worktree (`settings.json`) |\n"
+            "| Project | this `.qwen/` worktree (`settings.json` — "
+            "materialized from the framework's project-template and yours "
+            "to edit; `ocframework reconfigure` merges template updates, "
+            "your edits win) |\n"
             "\n"
             "qwen has no auth file: API keys (`DASHSCOPE_API_KEY`, or "
             "`OPENAI_API_KEY` + `OPENAI_BASE_URL`) are provided via the env "
@@ -537,23 +538,29 @@ _README_SECTIONS: Dict[str, Dict[str, str]] = {
         ),
         "docs": "- Qwen Code docs: https://github.com/QwenLM/qwen-code",
     },
-    "dsh": {
+    "dsh-freehand": {
         "models": (
             "### Available Models\n"
             "\n"
-            "dsh takes credentials from the environment: set "
-            "`DEEPSEEK_API_KEY` in this `.dsh/.env`, in the host "
-            "`~/.dsh/.env` (merged as lowest-priority launch env), or "
-            "pass it with `launch -e`. Provider and model entries live "
-            "in `settings.yaml` (`apiKeyEnv` credential refs; the "
-            "`llm-pi-ai` section registers custom providers). The "
-            "model-stack env vars (`OCF_MAIN_MODEL`, `OCF_BUILD_MODEL`, "
-            "`OCF_SMALL_MODEL`) are not wired for dsh (the `models` "
-            "feature prompt is hidden for this tool).\n"
+            "dsh takes credentials from the environment: set the "
+            "provider key (e.g. `ZAI_TOKEN` for the shipped zai route) "
+            "in this `.dsh/.env`, in the host `~/.dsh/.env` (merged as "
+            "lowest-priority launch env), or pass it with `launch -e`. "
+            "Provider and model entries live in the system layer "
+            "(`~/.dsh/cordis.patch.yml` or its framework stub: "
+            "`apiKeyEnv` credential refs; `llm-pi-ai` provider rows "
+            "register routes, `agent-default-model` pins the default). "
+            "The model-stack env vars (`OCF_MAIN_MODEL`, "
+            "`OCF_BUILD_MODEL`, `OCF_SMALL_MODEL`) are not wired for "
+            "dsh (the `models` feature prompt is hidden for this "
+            "tool).\n"
         ),
         "install": (
-            "Node.js 22 + `npm install -g @deepseek-ai/dsh` in the "
-            "Dockerfile, version-pinned via the `OCF_AGENT_VERSION` build arg."
+            "Node.js 24 + `npm install -g @deepseek-ai/dsh pnpm@10` and "
+            "`ripgrep` in the Dockerfile, version-pinned via the "
+            "`OCF_AGENT_VERSION` build arg. pnpm installs promoted "
+            "plugins into `.dsh/node_modules/` (gitignored) at agent "
+            "runtime."
         ),
         "config_layers": (
             "## Configuration Layers\n"
@@ -562,27 +569,21 @@ _README_SECTIONS: Dict[str, Dict[str, str]] = {
             "\n"
             "| Layer | Location |\n"
             "|---|---|\n"
-            "| Global | host `~/.dsh/settings.yaml` and "
-            "`~/.dsh/.credentials.yaml`, mounted read-only at `~/.dsh/*` "
-            "in the container; host `~/.dsh/.env` merged as "
-            "lowest-priority launch env (an env `DEEPSEEK_API_KEY` wins "
-            "over the credentials store) |\n"
-            "| Framework | framework-config mounted at "
-            "`/opt/ocframework/config` (the `dsh/web-bind-all.patch.yml` "
-            "overlay) and `framework-nuts-and-bolts/{common,dsh}` under "
-            "`.dsh/` |\n"
-            "| Project | this `.dsh/` worktree (`.env`, compose, "
-            "`runtime_data/` = container home, so container `~/.dsh` "
-            "profiles/sessions persist) |\n"
+            "| Global (system) | host `~/.dsh/cordis.patch.yml` (provider "
+            "route + default model), `~/.dsh/.credentials.yaml` and "
+            "`~/.dsh/.env` — bind-mounted read-only into the container "
+            "root's `~/.dsh/`; framework stubs stand in when the host "
+            "files are missing |\n"
+            "| Project | this `.dsh/` worktree: `cordis.patch.yml`, "
+            "`root.patch.yml`, `plugins/`, `promoted.txt` — materialized "
+            "from the dsh-freehand tool repository and yours to edit; "
+            "`ocframework reconfigure` merges tool-repo updates, your "
+            "edits win |\n"
+            "| Session | `.dsh/state/` (gitignored): every ACP session "
+            "is its own dsh child process with its own profile under "
+            "its own `DSH_HOME`, so `plugin_manager` installs live "
+            "only in that session |\n"
             "\n"
-            "Saving settings or keys through the in-container Web UI "
-            "fails against the read-only mounts - edit "
-            "`~/.dsh/settings.yaml` on the host instead; dsh "
-            "hot-reloads it. The credentials document must be "
-            "owner-only (mode 0600): the framework stub is fixed up at "
-            "`init`, so re-run `ocframework init --force --tool dsh` (or "
-            "`chmod 600` the stub) if dsh reports a credentials file "
-            "readable beyond its owner after a fresh framework clone.\n"
         ),
         "serve": (
             "## Run the Web UI\n"
@@ -603,22 +604,32 @@ _README_SECTIONS: Dict[str, Dict[str, str]] = {
             "`http://127.0.0.1:<host-port>/?token=…` (pass "
             "`--server=5000` to fix the host port; without a value a "
             "free port is auto-assigned). Plain `launch` runs bare "
-            "`dsh`, which exits with a usage error - use `--server` or "
-            "pass through explicitly, e.g. `{{LAUNCH_COMMAND}} -- web "
-            "--no-open` or `{{LAUNCH_COMMAND}} -- --profile headless "
-            '"run tests"`.\n'
+            "`dsh`, which exits with a usage error - use `--server`, "
+            "`--acp`, or pass through explicitly, e.g. "
+            "`{{LAUNCH_COMMAND}} -- web --no-open`.\n"
         ),
         "acp": (
             "## Editor Integration (ACP)\n"
             "\n"
-            "dsh has no ACP/stdio mode - the Web UI is its interactive "
-            "surface for external clients:\n"
+            "ACP runs a root dsh whose stock bridge row is disabled by "
+            "the project-layer `root.patch.yml`, mounting the "
+            "acp-sandbox router: every editor session becomes a "
+            "dedicated child dsh process with its own profile and "
+            "`DSH_HOME` under `.dsh/state/`, so session-scoped plugin "
+            "installs never leak between sessions:\n"
             "\n"
             "```sh\n"
-            "{{LAUNCH_COMMAND}} --server\n"
+            "{{LAUNCH_COMMAND}} --acp <postfix>\n"
             "```\n"
+            "\n"
+            "The router also serves an HTTP JSON control API on a unix "
+            "socket (path in `.dsh/state/root.sock`) - see the "
+            "dsh-freehand tool repo README for the curl workflow "
+            "(sessions/new, send, close, logs).\n"
         ),
         "docs": (
+            "- dsh-freehand tool repository: "
+            "https://github.com/dzharikhin/dsh-freehand\n"
             "- dsh repository: https://github.com/deepseek-ai/deepseek-harness\n"
             "- dsh docs site: https://deepseek-harness.github.io/deepseek-harness/"
         ),
@@ -751,7 +762,7 @@ class TemplateHandler:
             global_config_path: Path to the global config layer (dir or file)
             global_auth_path: Path to the global auth file (opencode and dsh)
             framework_repo_path: Path to framework repository
-            agent_tool: Agent tool name ("opencode" | "qwen" | "dsh")
+            agent_tool: Agent tool name ("opencode" | "qwen" | "dsh-freehand")
             npmrc_path: Host ``~/.npmrc`` path when the file exists,
                 else None/"" (compose then falls back to /dev/null)
             m2_settings_path: Host ``~/.m2/settings.xml`` path when the
@@ -820,7 +831,7 @@ class TemplateHandler:
             port_mappings: List of Docker-style port mappings (e.g., ["8080:8080"])
             java_build_tools: Enabled Java build tools (e.g., ["maven"], ["gradle"]).
                 Empty/None mounts no build-tool volumes.
-            agent_tool: Agent tool name ("opencode" | "qwen" | "dsh")
+            agent_tool: Agent tool name ("opencode" | "qwen" | "dsh-freehand")
             docker_caps: Caps-mode selector for the docker feature —
                 switches the data-root mount target and the security
                 block to the caps variants (rootless outer daemon)
@@ -969,7 +980,7 @@ class TemplateHandler:
             debug_command: CLI debug command
             shell_command: CLI shell command
             branch_name: Git branch name for config worktree
-            agent_tool: Agent tool name ("opencode" | "qwen" | "dsh")
+            agent_tool: Agent tool name ("opencode" | "qwen" | "dsh-freehand")
 
         Returns:
             Rendered README content

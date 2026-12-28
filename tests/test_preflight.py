@@ -78,12 +78,12 @@ class TestConfigDirectoryExists:
         (tmp_path / ".qwen").mkdir()
         assert config_directory_exists(tmp_path, agent_tool="qwen") is True
 
-    def test_dsh_tool_checks_dsh_dir(self, tmp_path: Path):
-        """agent_tool='dsh' should check .dsh/, not .opencode/."""
+    def test_dsh_freehand_tool_checks_dsh_dir(self, tmp_path: Path):
+        """agent_tool='dsh-freehand' should check .dsh/, not .opencode/."""
         (tmp_path / ".opencode").mkdir()
-        assert config_directory_exists(tmp_path, agent_tool="dsh") is False
+        assert config_directory_exists(tmp_path, agent_tool="dsh-freehand") is False
         (tmp_path / ".dsh").mkdir()
-        assert config_directory_exists(tmp_path, agent_tool="dsh") is True
+        assert config_directory_exists(tmp_path, agent_tool="dsh-freehand") is True
 
 
 class TestDetectFrameworkRepoPath:
@@ -241,3 +241,70 @@ class TestDiscoverGlobalSettings:
 
         settings = discover_global_settings()
         assert settings.framework_repo_path == _detect_framework_repo_path()
+
+
+class TestFrameworkEnvFile:
+    """Tests for the framework-wide env file (~/.config/ocframework/.env)."""
+
+    @pytest.fixture
+    def xdg(self, tmp_path: Path, monkeypatch):
+        root = tmp_path / "xdg-config"
+        root.mkdir()
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(root))
+        return root
+
+    def test_path_follows_xdg_config_home(self, xdg):
+        from opencode_framework.config import framework_env_path
+
+        assert framework_env_path() == xdg / "ocframework" / ".env"
+
+    def test_values_read_with_interpolation(self, xdg):
+        from opencode_framework.config import framework_env_values
+
+        env_dir = xdg / "ocframework"
+        env_dir.mkdir()
+        (env_dir / ".env").write_text(
+            "MY_BASE=/opt/agents\n"
+            "OCF_TOOLS_DIR=${MY_BASE}/tools\n"
+            "WITH_DEFAULT=${NO_SUCH_VAR:-fallback}\n"
+        )
+
+        values = framework_env_values()
+
+        assert values["OCF_TOOLS_DIR"] == "/opt/agents/tools"
+        assert values["WITH_DEFAULT"] == "fallback"
+
+    def test_missing_file_is_empty(self, xdg):
+        from opencode_framework.config import framework_env_values
+
+        assert framework_env_values() == {}
+
+    def test_unreadable_file_yields_warning(self, xdg, monkeypatch):
+        import opencode_framework.config as config_module
+        from opencode_framework.config import framework_env_values
+
+        env_dir = xdg / "ocframework"
+        env_dir.mkdir()
+        (env_dir / ".env").write_text("KEY=broken\n")
+
+        def broken_read(*args, **kwargs):
+            raise OSError("permission denied")
+
+        monkeypatch.setattr(config_module, "dotenv_values", broken_read)
+
+        warnings: list[str] = []
+        assert framework_env_values(warnings=warnings) == {}
+        assert any("framework env file" in note for note in warnings)
+
+    def test_non_file_path_is_silently_empty(self, xdg):
+        """A directory (or missing entry) at the path is just 'absent':
+        machine preference files fail soft."""
+        from opencode_framework.config import framework_env_values
+
+        env_dir = xdg / "ocframework"
+        env_dir.mkdir()
+        (env_dir / ".env").mkdir()
+
+        warnings: list[str] = []
+        assert framework_env_values(warnings=warnings) == {}
+        assert warnings == []

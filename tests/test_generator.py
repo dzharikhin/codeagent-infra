@@ -4,7 +4,7 @@ import json
 import subprocess
 from pathlib import Path
 
-from opencode_framework.agent.registry import DSH_TOOL_SPEC, get_tool_spec
+from opencode_framework.agent.registry import DSH_FREEHAND_TOOL_SPEC, get_tool_spec
 from opencode_framework.config import GlobalSettings
 from opencode_framework.generators.base import GenerationContext
 from opencode_framework.generators.config_files import ConfigFilesGenerator
@@ -486,11 +486,11 @@ class TestLaunchCommands:
             == "ocframework launch --tool qwen --acp <postfix>"
         )
 
-    def test_acp_command_falls_back_to_server_for_dsh(self):
-        """dsh has no ACP mode; docs point at the Web UI instead."""
+    def test_acp_command_for_dsh_freehand(self):
+        """dsh-freehand ACP is the primary surface (root router)."""
         assert (
-            DocumentationGenerator.get_launch_commands("dsh")["acp"]
-            == "ocframework launch --tool dsh --server"
+            DocumentationGenerator.get_launch_commands("dsh-freehand")["acp"]
+            == "ocframework launch --tool dsh-freehand --acp <postfix>"
         )
 
 
@@ -575,20 +575,20 @@ class TestReadmeToolSections:
         assert "https://opencode.ai" not in readme
         assert "devcontainer-features/opencode" not in readme
 
-    def test_dsh_sections(self):
-        """dsh README shows dsh serve/token/settings wording."""
-        readme = self._render("dsh")
+    def test_dsh_freehand_sections(self):
+        """dsh-freehand README shows serve/token/settings wording."""
+        readme = self._render("dsh-freehand")
         assert "container port 3080" in readme
-        assert "DEEPSEEK_API_KEY" in readme
+        assert "ZAI_TOKEN" in readme
         assert "@deepseek-ai/dsh" in readme
         assert "?token=" in readme
         assert "no TUI" in readme
         assert "/opt/ocframework/config/dsh/web-bind-all.patch.yml" in readme
         assert "ocframework launch --server" in readme
 
-    def test_dsh_sections_order_patch_before_web_flags(self):
+    def test_dsh_freehand_sections_order_patch_before_web_flags(self):
         """serve command must place --patch before the web app flags."""
-        readme = self._render("dsh")
+        readme = self._render("dsh-freehand")
         patch_idx = readme.index("--patch")
         no_open_idx = readme.index("--no-open")
         assert patch_idx < no_open_idx
@@ -610,14 +610,14 @@ class TestReadmeToolSections:
         # qwen README must not leak opencode's ACP args
         assert '"launch", "--tool", "opencode"' not in qwen_readme
 
-        dsh_readme = self._render("dsh")
+        dsh_readme = self._render("dsh-freehand")
         assert "## Editor Integration (ACP)" in dsh_readme
-        assert "no ACP/stdio mode" in dsh_readme
-        assert "ocframework launch --server" in dsh_readme
+        assert "acp-sandbox" in dsh_readme
+        assert "--acp <postfix>" in dsh_readme
 
-    def test_dsh_sections_exclude_other_tool_wording(self):
-        """dsh README must not leak opencode/qwen-specific content."""
-        readme = self._render("dsh")
+    def test_dsh_freehand_sections_exclude_other_tool_wording(self):
+        """dsh-freehand README must not leak opencode/qwen-specific content."""
+        readme = self._render("dsh-freehand")
         assert "OPENCODE_SERVER_PASSWORD" not in readme
         assert "QWEN_SERVER_TOKEN" not in readme
         assert "opencode models" not in readme
@@ -625,7 +625,7 @@ class TestReadmeToolSections:
 
     def test_no_unresolved_placeholders(self):
         """Rendered README must not contain any template placeholders."""
-        for tool in ("opencode", "qwen", "dsh"):
+        for tool in ("opencode", "qwen", "dsh-freehand"):
             readme = self._render(tool)
             assert "{{" not in readme
 
@@ -1048,42 +1048,56 @@ class TestComposeGenerator:
         assert "seccomp=unconfined" in compose_content
 
 
-class TestDshConfigGeneration:
-    """Tests for dsh .env and compose generation."""
+class TestDshFreehandConfigGeneration:
+    """Tests for dsh-freehand .env and compose generation."""
 
-    def test_dsh_env_declares_tool_and_global_keys(self, tmp_path: Path, monkeypatch):
+    def test_dsh_freehand_env_declares_tool_and_global_keys(
+        self, tmp_path: Path, monkeypatch
+    ):
         monkeypatch.delenv("SUDO_USER", raising=False)
         monkeypatch.setenv("HOME", str(tmp_path / "home"))
         dsh_dir = tmp_path / ".dsh"
         dsh_dir.mkdir()
-        ctx = _make_generation_context(tmp_path, config_dir=dsh_dir, agent_tool="dsh")
+        ctx = _make_generation_context(
+            tmp_path, config_dir=dsh_dir, agent_tool="dsh-freehand"
+        )
 
         ConfigFilesGenerator().generate(ctx)
 
         env_content = (dsh_dir / ".env").read_text()
-        assert "OCF_AGENT_TOOL=dsh" in env_content
+        assert "OCF_AGENT_TOOL=dsh-freehand" in env_content
         assert "OCF_GLOBAL_CONFIG_PATH" in env_content
         assert "OCF_GLOBAL_AUTH_PATH" in env_content
 
-    def test_dsh_compose_pins_dsh_home_and_mounts_global_files(self, tmp_path: Path):
+    def test_dsh_freehand_compose_mounts_global_files(self, tmp_path: Path):
         repo_root = tmp_path / "myproject"
         repo_root.mkdir()
         dsh_dir = repo_root / ".dsh"
         dsh_dir.mkdir()
-        ctx = _make_generation_context(repo_root, config_dir=dsh_dir, agent_tool="dsh")
+        ctx = _make_generation_context(
+            repo_root, config_dir=dsh_dir, agent_tool="dsh-freehand"
+        )
 
         ComposeGenerator().generate(ctx)
 
         compose_content = (dsh_dir / "docker-compose.yaml").read_text()
+        # DSH_HOME stays pinned: the router reads the user's home patch
+        # from the root process env, and the system-layer binds land at
+        # exactly that path.
         assert "DSH_HOME=/home/${REMOTE_USER}/.dsh" in compose_content
         assert (
             "- ${OCF_GLOBAL_CONFIG_PATH:-/dev/null}:"
-            "/home/${REMOTE_USER}/.dsh/settings.yaml:ro" in compose_content
+            "/home/${REMOTE_USER}/.dsh/cordis.patch.yml:ro" in compose_content
         )
         assert (
             "- ${OCF_GLOBAL_AUTH_PATH:-/dev/null}:"
             "/home/${REMOTE_USER}/.dsh/.credentials.yaml:ro" in compose_content
         )
+        # No dsh-home volume: session state lives in .dsh/state on the
+        # project mount, not in a named volume.
+        assert "dsh-home-" not in compose_content
+        # No nuts mounts: the flavor ships self-contained content.
+        assert "framework-nuts-and-bolts" not in compose_content
         assert 'command: ""' in compose_content
 
     def test_opencode_compose_keeps_empty_default_command(self, tmp_path: Path):
@@ -1157,10 +1171,17 @@ class TestAuthStubPermissions:
     @staticmethod
     def _framework_repo_with_stub(tmp_path: Path) -> Path:
         framework_repo = tmp_path / "framework"
-        stub = framework_repo.joinpath("framework-config", *DSH_TOOL_SPEC.stub_relpath)
-        stub.parent.mkdir(parents=True)
-        stub.write_text("{}\n")
-        stub.chmod(0o644)
+        stubs = framework_repo / "framework-config" / "dsh" / "stubs"
+        stubs.mkdir(parents=True)
+        credentials_stub = stubs / (
+            DSH_FREEHAND_TOOL_SPEC.auth_stub_relpath[-1]
+            if DSH_FREEHAND_TOOL_SPEC.auth_stub_relpath
+            else DSH_FREEHAND_TOOL_SPEC.stub_relpath[-1]
+        )
+        credentials_stub.write_text("{}\n")
+        credentials_stub.chmod(0o644)
+        config_stub = stubs / DSH_FREEHAND_TOOL_SPEC.stub_relpath[-1]
+        config_stub.write_text("{}\n")
         return framework_repo
 
     def test_stub_hardened_when_wired_as_auth_fallback(
@@ -1175,7 +1196,7 @@ class TestAuthStubPermissions:
         ctx = _make_generation_context(
             tmp_path,
             config_dir=dsh_dir,
-            agent_tool="dsh",
+            agent_tool="dsh-freehand",
             global_settings=_make_global_settings(
                 framework_repo_path=str(framework_repo)
             ),
@@ -1207,7 +1228,7 @@ class TestAuthStubPermissions:
         ctx = _make_generation_context(
             tmp_path,
             config_dir=dsh_dir,
-            agent_tool="dsh",
+            agent_tool="dsh-freehand",
             global_settings=_make_global_settings(
                 framework_repo_path=str(framework_repo)
             ),
@@ -1225,7 +1246,7 @@ class TestHostDotfileMirrorRendering:
     """Rendering of the host ~/.npmrc and ~/.m2/settings.xml mirrors."""
 
     def test_compose_has_npmrc_mount_for_every_tool(self):
-        for tool in ("opencode", "qwen", "dsh"):
+        for tool in ("opencode", "qwen", "dsh-freehand"):
             content = TemplateHandler.render_compose_template("repo", agent_tool=tool)
             assert NPMRC_MOUNT_LINE in content
             assert (
@@ -1237,7 +1258,7 @@ class TestHostDotfileMirrorRendering:
         assert NPMRC_MOUNT_LINE in content
 
     def test_compose_has_gitconfig_mount_for_every_tool(self):
-        for tool in ("opencode", "qwen", "dsh"):
+        for tool in ("opencode", "qwen", "dsh-freehand"):
             content = TemplateHandler.render_compose_template("repo", agent_tool=tool)
             assert GITCONFIG_MOUNT_LINE in content
             assert (
@@ -1572,3 +1593,140 @@ class TestSshAgentComposeLines:
             ssh_agent_dir="/home/alice/.ocframework/ssh-agent"
         )
         assert "{{" not in content
+
+
+class TestGitignoreExtras:
+    """The config worktree .gitignore carries the flavor's runtime
+    state entries (dsh-freehand: state/, pnpm-lock.yaml)."""
+
+    def test_dsh_freehand_gitignore_has_state_entries(
+        self, tmp_path: Path, monkeypatch
+    ):
+        monkeypatch.delenv("SUDO_USER", raising=False)
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        dsh_dir = tmp_path / ".dsh"
+        dsh_dir.mkdir()
+        ctx = _make_generation_context(
+            tmp_path, config_dir=dsh_dir, agent_tool="dsh-freehand"
+        )
+
+        ConfigFilesGenerator().generate(ctx)
+
+        gitignore = (dsh_dir / ".gitignore").read_text()
+        assert "runtime_data/" in gitignore
+        assert "node_modules/" in gitignore
+        assert "state/" in gitignore
+        assert "pnpm-lock.yaml" in gitignore
+
+    def test_builtin_gitignore_has_no_extras(self, tmp_path: Path, monkeypatch):
+        monkeypatch.delenv("SUDO_USER", raising=False)
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        opencode_dir = tmp_path / ".opencode"
+        opencode_dir.mkdir()
+        ctx = _make_generation_context(tmp_path, config_dir=opencode_dir)
+
+        ConfigFilesGenerator().generate(ctx)
+
+        gitignore = (opencode_dir / ".gitignore").read_text()
+        assert "state/" not in gitignore
+        assert "pnpm-lock.yaml" not in gitignore
+
+
+class TestNutsSymlink:
+    """The framework-nuts-and-bolts symlink is only created for tools
+    that mount the nuts dirs (external flavors ship self-contained
+    content)."""
+
+    def _framework_repo(self, tmp_path: Path) -> Path:
+        framework = tmp_path / "framework"
+        nuts = framework / "framework-nuts-and-bolts" / "common"
+        nuts.mkdir(parents=True)
+        (nuts / "README.md").write_text("nuts\n")
+        return framework
+
+    def _generate(self, tmp_path: Path, tool: str) -> Path:
+        import importlib
+
+        from opencode_framework.wizard import WizardResult
+
+        orchestrator_module = importlib.import_module(
+            "opencode_framework.generators.orchestrator"
+        )
+        orchestrator = orchestrator_module.GenerationOrchestrator()
+        repo_root = tmp_path / "proj"
+        repo_root.mkdir()
+        dirname = ".dsh" if tool == "dsh-freehand" else ".opencode"
+        (repo_root / dirname).mkdir()
+        wizard_result = WizardResult(
+            branch_name="codeagent-test",
+            optional_features=[],
+            agent_tool=tool,
+        )
+        # Patch the orchestrator's imported settings discovery to the
+        # fixture framework repo (import-time binding).
+        original = orchestrator_module.discover_global_settings
+        orchestrator_module.discover_global_settings = lambda: _make_global_settings(
+            framework_repo_path=str(self._framework_repo(tmp_path))
+        )
+        try:
+            orchestrator.generate(repo_root, wizard_result)
+        finally:
+            orchestrator_module.discover_global_settings = original
+        return repo_root / dirname
+
+    def test_opencode_gets_symlink(self, tmp_path: Path, monkeypatch):
+        monkeypatch.delenv("SUDO_USER", raising=False)
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        config_dir = self._generate(tmp_path, "opencode")
+        assert (config_dir / "framework-nuts-and-bolts").is_symlink()
+
+    def test_dsh_freehand_gets_no_symlink(self, tmp_path: Path, monkeypatch):
+        monkeypatch.delenv("SUDO_USER", raising=False)
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        config_dir = self._generate(tmp_path, "dsh-freehand")
+        assert not (config_dir / "framework-nuts-and-bolts").exists()
+        # The runtime_data scaffold is still there.
+        assert (config_dir / "runtime_data").is_dir()
+
+
+class TestRuntimeDataSubdirs:
+    """Spec-requested runtime_data subdirs are pre-created (Docker's
+    bind-target parents are root-owned; the agent user must own its
+    DSH_HOME path)."""
+
+    def test_dsh_freehand_dsh_home_pre_created(self, tmp_path: Path):
+        from opencode_framework.generators.orchestrator import GenerationOrchestrator
+        from opencode_framework.wizard import WizardResult
+
+        repo_root = tmp_path / "proj"
+        repo_root.mkdir()
+        (repo_root / ".dsh").mkdir()
+        orchestrator = GenerationOrchestrator()
+        orchestrator.generate(
+            repo_root,
+            WizardResult(
+                branch_name="codeagent-test",
+                optional_features=[],
+                agent_tool="dsh-freehand",
+            ),
+        )
+        assert (repo_root / ".dsh" / "runtime_data" / ".dsh").is_dir()
+
+    def test_opencode_creates_no_extra_subdirs(self, tmp_path: Path):
+        from opencode_framework.generators.orchestrator import GenerationOrchestrator
+        from opencode_framework.wizard import WizardResult
+
+        repo_root = tmp_path / "proj"
+        repo_root.mkdir()
+        (repo_root / ".opencode").mkdir()
+        orchestrator = GenerationOrchestrator()
+        orchestrator.generate(
+            repo_root,
+            WizardResult(
+                branch_name="codeagent-test",
+                optional_features=[],
+                agent_tool="opencode",
+            ),
+        )
+        runtime = (repo_root / ".opencode" / "runtime_data").iterdir()
+        assert sorted(p.name for p in runtime) == [".cache", ".local"]

@@ -5,7 +5,9 @@ import pwd
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
+
+from dotenv import dotenv_values
 
 
 def get_local_home() -> Path:
@@ -203,6 +205,51 @@ def get_local_config_root() -> Path:
         return Path(xdg_config)
 
     return get_local_home() / ".config"
+
+
+def framework_env_path() -> Path:
+    """Path of the framework-wide env file.
+
+    ``$XDG_CONFIG_HOME/ocframework/.env`` (default
+    ``~/.config/ocframework/.env``): machine-level variables shared by
+    every harness — the lowest env layer for launches and the place
+    where host-side tool-source keys (``OCF_TOOLS_DIR``,
+    ``OCF_<TOOL>_SOURCE``) and the machine-default agent tool
+    (``OCF_AGENT_TOOL``) live.
+    """
+    return get_local_config_root() / "ocframework" / ".env"
+
+
+def framework_env_values(
+    warnings: Optional[List[str]] = None,
+) -> Dict[str, str]:
+    """Read the framework-wide env file (best-effort).
+
+    Interpolation is on: ``${VAR}`` references resolve against values
+    defined earlier in the same file, then the process environment,
+    then ``${VAR:-default}`` fallbacks — the same resolver semantics
+    the layered loader applies after merging (see
+    ``load_env_with_overrides``). A missing file is an empty dict; a
+    parse failure appends a note for the caller to surface and yields
+    no values (host-side resolution then falls back to the process
+    environment).
+
+    Args:
+        warnings: Optional list collecting human-readable notes.
+
+    Returns:
+        The file's variables as a plain string dict.
+    """
+    path = framework_env_path()
+    if not path.is_file():
+        return {}
+    try:
+        parsed = dotenv_values(path, interpolate=True)
+    except Exception as e:  # noqa: BLE001 - best-effort by contract
+        if warnings is not None:
+            warnings.append(f"Could not read framework env file {path}: {e}")
+        return {}
+    return {key: (value if value is not None else "") for key, value in parsed.items()}
 
 
 def get_local_data_home() -> Path:

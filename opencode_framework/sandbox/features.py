@@ -136,7 +136,7 @@ def prompt_feature_changes(
         current_features: Currently-enabled feature keys
         current_java_build_tools: Currently enabled Java build tools (for defaults)
         current_ssh_files: Current ssh file allowlist (for defaults)
-        agent_tool: Agent tool name ("opencode" | "qwen" | "dsh"); gates
+        agent_tool: Agent tool name ("opencode" | "qwen" | "dsh-freehand"); gates
             the models feature prompt (hidden for unwired tools)
 
     Returns:
@@ -405,7 +405,7 @@ def reconcile_env_for_features(
             caller owns the detection/prompt decision).
         ssh_enabled: Whether the ssh feature is enabled; gates the
             ``OCF_SSH_DIR_PATH`` value.
-        agent_tool: Agent tool name ("opencode" | "qwen" | "dsh");
+        agent_tool: Agent tool name ("opencode" | "qwen" | "dsh-freehand");
             drives the auth-stub pin (non-mirroring tools only).
 
     Returns:
@@ -643,7 +643,7 @@ def update_features(
         config_dir: Path to the agent tool's config worktree
             (e.g. .opencode/, .qwen/ or .dsh/)
         repo_name: Repository name (used in managed compose volume names)
-        agent_tool: Agent tool name ("opencode" | "qwen" | "dsh"); drives the
+        agent_tool: Agent tool name ("opencode" | "qwen" | "dsh-freehand"); drives the
             tool-suffixed volume names and entrypoint binary written by
             the compose reconciler
         docker_caps: Caps-mode selector for the docker feature, forwarded

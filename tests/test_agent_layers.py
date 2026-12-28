@@ -1,19 +1,23 @@
 """Tests for agent config layers: discovery, stubs, project layers."""
 
 import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
 
 from opencode_framework.agent.layers import (
-    QWEN_PROJECT_SETTINGS_STUB,
     discover_global_layer,
-    ensure_qwen_project_layer,
     expected_global_auth_path,
     expected_global_env_path,
 )
 from opencode_framework.agent.registry import (
-    DSH_TOOL_SPEC,
+    DSH_FREEHAND_TOOL_SPEC,
     OPENCODE_TOOL_SPEC,
     QWEN_TOOL_SPEC,
 )
+from opencode_framework.agent.template import materialize, read_template_lock, sync
 
 
 class TestExpectedGlobalEnvPath:
@@ -136,7 +140,7 @@ class TestExpectedGlobalAuthPath:
 
     def test_dsh_resolves_under_home(self, tmp_path):
         path = expected_global_auth_path(
-            DSH_TOOL_SPEC,
+            DSH_FREEHAND_TOOL_SPEC,
             data_home=tmp_path / "unused-data",
             home=tmp_path,
         )
@@ -155,67 +159,122 @@ class TestExpectedGlobalAuthPath:
 
 
 class TestDiscoverGlobalLayerDsh:
-    """Tests for dsh global layer discovery (settings + credentials)."""
+    """Tests for dsh global layer discovery (home patch + credentials)."""
 
-    def test_finds_settings_and_credentials(self, tmp_path):
+    def test_finds_home_patch_and_credentials(self, tmp_path):
         home = tmp_path / "home"
-        settings = home / ".dsh" / "settings.yaml"
+        home_patch = home / ".dsh" / "cordis.patch.yml"
         credentials = home / ".dsh" / ".credentials.yaml"
-        settings.parent.mkdir(parents=True)
-        settings.write_text("{}")
+        home_patch.parent.mkdir(parents=True)
+        home_patch.write_text("{}")
         credentials.write_text("{}")
 
-        layer = discover_global_layer(DSH_TOOL_SPEC, home=home)
+        layer = discover_global_layer(DSH_FREEHAND_TOOL_SPEC, home=home)
         assert layer.global_found is True
-        assert layer.global_path == str(settings)
+        assert layer.global_path == str(home_patch)
         assert layer.auth_found is True
         assert layer.auth_path == str(credentials)
 
     def test_missing_paths_reported_not_found(self, tmp_path):
-        layer = discover_global_layer(DSH_TOOL_SPEC, home=tmp_path / "empty")
+        layer = discover_global_layer(DSH_FREEHAND_TOOL_SPEC, home=tmp_path / "empty")
         assert layer.global_found is False
         assert layer.global_path is None
         assert layer.auth_found is False
         assert layer.auth_path is None
 
-    def test_settings_only_found_auth_missing(self, tmp_path):
+    def test_home_patch_only_found_auth_missing(self, tmp_path):
         home = tmp_path / "home"
-        settings = home / ".dsh" / "settings.yaml"
-        settings.parent.mkdir(parents=True)
-        settings.write_text("{}")
+        home_patch = home / ".dsh" / "cordis.patch.yml"
+        home_patch.parent.mkdir(parents=True)
+        home_patch.write_text("{}")
 
-        layer = discover_global_layer(DSH_TOOL_SPEC, home=home)
+        layer = discover_global_layer(DSH_FREEHAND_TOOL_SPEC, home=home)
         assert layer.global_found is True
         assert layer.auth_found is False
         assert layer.auth_path is None
 
     def test_stub_path_derived_from_framework_repo(self, tmp_path):
         layer = discover_global_layer(
-            DSH_TOOL_SPEC,
+            DSH_FREEHAND_TOOL_SPEC,
             home=tmp_path,
             framework_repo_path=str(tmp_path),
         )
+        # The config-slot stub is the home patch; the credentials stub
+        # rides separately via auth_stub_relpath.
         assert layer.stub_path == str(
-            tmp_path / "framework-config" / "dsh" / "stubs" / "stub-credentials.yaml"
+            tmp_path / "framework-config" / "dsh" / "stubs" / "stub-cordis.patch.yml"
         )
 
 
 class TestQwenProjectLayer:
-    """Tests for .qwen/ project stub generation."""
+    """The qwen project layer comes from the framework's project template.
 
-    def test_creates_settings_stub_when_missing(self, tmp_path):
-        config_dir = tmp_path / ".qwen"
-        created = ensure_qwen_project_layer(config_dir)
-        assert created == config_dir / "settings.json"
-        assert created is not None
-        assert json.loads(created.read_text()) == {}
-        assert created.read_text() == QWEN_PROJECT_SETTINGS_STUB
+    The old ``settings.json = {}`` stub is gone: ``init`` materializes
+    the template (only-if-missing), ``reconfigure`` merges template
+    updates into existing files (an old "{}" stub gains every key).
+    """
 
-    def test_never_overwrites_existing_settings(self, tmp_path):
+    pytestmark = pytest.mark.skipif(
+        shutil.which("git") is None,
+        reason="git not installed",
+    )
+
+    @pytest.fixture
+    def framework_repo(self, tmp_path: Path) -> Path:
+        repo = tmp_path / "framework"
+        repo.mkdir()
+        template = repo / "framework-config" / "qwen" / "project-template"
+        template.mkdir(parents=True)
+        (template / "settings.json").write_text(
+            json.dumps(
+                {
+                    "model": {"name": "${OCF_MAIN_MODEL}"},
+                    "telemetry": {"enabled": False},
+                },
+                indent=2,
+            )
+            + "\n"
+        )
+        for args in (
+            ["init"],
+            ["config", "user.email", "test@example.com"],
+            ["config", "user.name", "Test"],
+            ["add", "-A"],
+            ["-c", "commit.gpgsign=false", "commit", "-m", "t"],
+        ):
+            subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+        return repo
+
+    def test_init_materializes_settings(self, framework_repo: Path, tmp_path: Path):
         config_dir = tmp_path / ".qwen"
-        config_dir.mkdir(parents=True)
-        settings = config_dir / "settings.json"
-        settings.write_text('{"custom": true}')
-        created = ensure_qwen_project_layer(config_dir)
-        assert created is None
-        assert settings.read_text() == '{"custom": true}'
+        config_dir.mkdir()
+        report = materialize(framework_repo, QWEN_TOOL_SPEC, config_dir)
+        settings = json.loads((config_dir / "settings.json").read_text())
+        assert settings["model"]["name"] == "${OCF_MAIN_MODEL}"
+        assert report.lock_written is True
+
+    def test_reconfigure_upgrades_legacy_stub(
+        self, framework_repo: Path, tmp_path: Path
+    ):
+        """The pre-template "{}" stub gains every template key additively."""
+        config_dir = tmp_path / ".qwen"
+        config_dir.mkdir()
+        (config_dir / "settings.json").write_text("{}\n")
+        sync(framework_repo, QWEN_TOOL_SPEC, config_dir, apply=True)
+        settings = json.loads((config_dir / "settings.json").read_text())
+        assert settings["model"] == {"name": "${OCF_MAIN_MODEL}"}
+        assert settings["telemetry"] == {"enabled": False}
+        assert read_template_lock(config_dir) is not None
+
+    def test_custom_user_values_survive_the_merge(
+        self, framework_repo: Path, tmp_path: Path
+    ):
+        config_dir = tmp_path / ".qwen"
+        config_dir.mkdir()
+        (config_dir / "settings.json").write_text(
+            json.dumps({"model": {"name": "custom-model"}}) + "\n"
+        )
+        sync(framework_repo, QWEN_TOOL_SPEC, config_dir, apply=True)
+        settings = json.loads((config_dir / "settings.json").read_text())
+        assert settings["model"]["name"] == "custom-model"
+        assert settings["telemetry"] == {"enabled": False}

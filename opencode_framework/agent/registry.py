@@ -1,11 +1,12 @@
 """Agent tool registry: one ToolSpec per supported agent CLI.
 
-Holds every piece of tool-specific knowledge (opencode, qwen, dsh) as
-frozen data: binary/service name, serve command, install mechanism, and
-the compose/env fragments that fill the agent slots in the sandbox
-templates (``{{AGENT_ENV}}``, ``{{AGENT_MOUNTS}}``, ``{{AGENT_FEATURE}}``,
-``{{AGENT_INSTALL}}``). Sandbox code consumes these specs but never
-defines tool knowledge itself.
+Holds every piece of tool-specific knowledge (opencode, qwen,
+dsh-freehand) as frozen data: binary/service name, serve command,
+install mechanism, and the compose/env fragments that fill the agent
+slots in the sandbox templates (``{{AGENT_ENV}}``,
+``{{AGENT_MOUNTS}}``, ``{{AGENT_FEATURE}}``, ``{{AGENT_INSTALL}}``).
+Sandbox code consumes these specs but never defines tool knowledge
+itself.
 """
 
 from dataclasses import dataclass
@@ -127,6 +128,36 @@ class InstallSpec:
 
 
 @dataclass(frozen=True)
+class ExternalContent:
+    """Project-layer content shipped by an external tool repository.
+
+    Flavors (dsh-freehand) are standalone products: the tool repo owns
+    the project-layer content — patches, plugins, the promotion list,
+    the agent conventions — and ocframework materializes the declared
+    paths from a clone of that repository into the config worktree
+    (never a copy of the whole repo: the tool's own README and runtime
+    state stay out of the project layer). The git spec is hardcoded
+    per tool, exactly like every other piece of tool knowledge —
+    integrating a new external tool is development, not configuration.
+
+    Attributes:
+        git_spec: Clone URL of the tool repository (the framework
+            auto-clones it under ``$OCF_TOOLS_DIR`` when no local
+            source exists; see ``agent.tool_source``).
+        paths: Repo-relative paths materialized into the config
+            worktree. An entry may be a file or a directory
+            (materialized recursively).
+        gitignore_extra: Extra lines appended to the generated config
+            worktree ``.gitignore`` (the tool's runtime state, e.g.
+            dsh-freehand's ``state/``).
+    """
+
+    git_spec: str
+    paths: Tuple[str, ...]
+    gitignore_extra: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class ToolSpec:
     """Everything the framework needs to know about one agent tool."""
 
@@ -144,6 +175,10 @@ class ToolSpec:
     global_config_relpath: Tuple[str, ...]
     global_env_relpath: Tuple[str, ...]
     auth_relpath: Optional[Tuple[str, ...]]
+    # Framework stub standing in for the config-path slot when the host
+    # file is missing (dsh: the cordis.patch.yml home-patch stub).
+    # Tools whose global slot is a directory (opencode) have no config
+    # stub: an empty OCF_GLOBAL_CONFIG_PATH renders instead.
     stub_relpath: Tuple[str, ...]
     context_files: Tuple[str, ...]
     auth_base: Literal["data_home", "home"] = "data_home"
@@ -159,6 +194,13 @@ class ToolSpec:
     # The compose reconciler strips them and re-injects missing current
     # agent env lines, so migrations propagate via reconfigure alone.
     legacy_env_lines: Tuple[str, ...] = ()
+    # Exact managed compose mount lines rendered by older framework
+    # versions (e.g. the framework-layer settings file mount removed
+    # by the project-template migration). The compose reconciler strips
+    # them; nothing is re-injected. Bind-mounting a missing source
+    # would make docker create a directory at the target, so stale
+    # lines must never survive a reconcile.
+    legacy_mount_lines: Tuple[str, ...] = ()
     # Whether the tool's host auth file is mirrored into the sandbox.
     # False for opencode: v2 reads provider keys live from the
     # environment and copies a legacy auth.json once into its sandbox
@@ -176,6 +218,28 @@ class ToolSpec:
     # 'models' feature prompt stays hidden for it (the .env keys are
     # still rendered and passed through, just unused).
     model_env_stack: bool = False
+    # Framework stub standing in for the auth slot when different from
+    # ``stub_relpath`` (dsh keeps the credentials stub separate from
+    # the home-patch stub). None falls back to ``stub_relpath``.
+    auth_stub_relpath: Optional[Tuple[str, ...]] = None
+    # Project-layer content source. None = a builtin profile: the
+    # framework repo's framework-config/<subdir>/project-template/
+    # is the source (opencode, qwen). An ExternalContent = a flavor:
+    # the project layer is materialized from a clone of the external
+    # tool repository (dsh-freehand) by the template engine — see
+    # ``agent.template`` and ``agent.tool_source``.
+    content_source: Optional[ExternalContent] = None
+    # Subdirectories of the config worktree's runtime_data bind
+    # (mounted at /home/${REMOTE_USER}) the tool needs pre-created at
+    # init. Docker creates missing bind-target parents as root, which
+    # the agent user cannot write into (dsh-freehand's root process
+    # writes its profile state under $DSH_HOME); pre-creating them at
+    # init — running as the user — keeps them agent-writable.
+    runtime_data_subdirs: Tuple[str, ...] = ()
+    # Whether the framework-nuts-and-bolts per-tool mounts belong in
+    # the compose file (and the worktree symlink). External flavors
+    # ship self-contained content and mount nothing.
+    mounts_nuts: bool = True
 
 
 _OPENCODE_CONFIG_DIRNAME = ".opencode"
@@ -201,18 +265,28 @@ _QWEN_DOCKERFILE_INSTALL = (
 )
 
 _DSH_DOCKERFILE_INSTALL = (
-    "# dsh (DeepSeek Harness) CLI: Node 22 (nodesource) + npm install\n"
+    "# dsh (DeepSeek Harness) CLI: Node 24 (dsh engines:\n"
+    "# ^24.22.3 || >=26.13.1) + global dsh + pnpm (project-layer plugin\n"
+    "# installs) + ripgrep (the shell-only FreeHand toolset greps with\n"
+    "# it; dsh's packaged ripgrep is not on the bash PATH)\n"
     "RUN apt-get update \\\n"
     "    && apt-get install -y --no-install-recommends ca-certificates curl gnupg \\\n"
+    "       ripgrep \\\n"
     "    && mkdir -p /etc/apt/keyrings \\\n"
     "    && curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key \\\n"
     "       | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg \\\n"
     '    && echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg]'
-    ' https://deb.nodesource.com/node_22.x nodistro main" \\\n'
+    ' https://deb.nodesource.com/node_24.x nodistro main" \\\n'
     "       > /etc/apt/sources.list.d/nodesource.list \\\n"
     "    && apt-get update \\\n"
     "    && apt-get install -y --no-install-recommends nodejs \\\n"
-    "    && npm install -g @deepseek-ai/dsh@${OCF_AGENT_VERSION} \\\n"
+    "    && npm install -g @deepseek-ai/dsh@${OCF_AGENT_VERSION} pnpm@10 \\\n"
+    # dsh-freehand's meter plugin resolves zod from the running dsh
+    # installation's node_modules root (dirname^4 of the dsh entry);
+    # a global npm install keeps dsh's zod nested under
+    # @deepseek-ai/dsh/node_modules, so this top-level alias makes the
+    # resolution land on dsh's own zod — deterministic, no version drift.
+    "    && ln -s @deepseek-ai/dsh/node_modules/zod /usr/lib/node_modules/zod \\\n"
     "    && apt-get purge -y gnupg \\\n"
     "    && apt-get autoremove -y \\\n"
     "    && rm -rf /var/lib/apt/lists/*"
@@ -233,15 +307,33 @@ _OPENCODE_GLOBAL_DIR_MOUNT = (
 _OPENCODE_LEGACY_TUI_ENV_LINE = _env_line(
     "OPENCODE_TUI_CONFIG", "${OCF_REMOTE_FRAMEWORK_CONFIG_PATH}/opencode/tui.json"
 )
+# Managed compose environment line rendered before the framework-layer
+# removal. The opencode project config now lives in the worktree
+# (materialized from framework-config/opencode/project-template/), so
+# the reconciler strips the framework-path line and injects the
+# worktree one.
+_OPENCODE_LEGACY_CONFIG_ENV_LINE = _env_line(
+    "OPENCODE_CONFIG", "${OCF_REMOTE_FRAMEWORK_CONFIG_PATH}/opencode/config.json"
+)
 _QWEN_GLOBAL_FILE_MOUNT = (
     "${OCF_GLOBAL_CONFIG_PATH:-/dev/null}:/opt/ocframework/global/qwen-settings.json"
 )
-_QWEN_FRAMEWORK_SETTINGS_MOUNT = (
+# Managed compose mount line rendered before the framework-layer
+# removal: the framework qwen-settings.json file was mounted as the
+# container's global settings. The project template settings.json
+# (materialized into the worktree) replaces it; the reconciler strips
+# the stale line.
+_QWEN_LEGACY_FRAMEWORK_SETTINGS_MOUNT = _mount(
     "${OCF_LOCAL_FRAMEWORK_PATH}/framework-config/qwen/qwen-settings.json:"
     "/home/${REMOTE_USER}/.qwen/settings.json"
 )
-_DSH_GLOBAL_SETTINGS_MOUNT = (
-    "${OCF_GLOBAL_CONFIG_PATH:-/dev/null}:/home/${REMOTE_USER}/.dsh/settings.yaml"
+# The system layer file the acp-sandbox router passes to every child
+# session before the project patch (later wins): dsh 0.3 composes
+# $DSH_HOME/cordis.patch.yml (provider route + default model). The
+# root process's DSH_HOME is its default home (~/.dsh in the
+# container), so one file bind covers the whole layer chain.
+_DSH_HOME_PATCH_MOUNT = (
+    "${OCF_GLOBAL_CONFIG_PATH:-/dev/null}:/home/${REMOTE_USER}/.dsh/cordis.patch.yml"
 )
 _DSH_AUTH_MOUNT = (
     "${OCF_GLOBAL_AUTH_PATH:-/dev/null}:/home/${REMOTE_USER}/.dsh/.credentials.yaml"
@@ -268,7 +360,7 @@ OPENCODE_TOOL_SPEC = ToolSpec(
     ),
     compose_env_fragment=_env_line(
         "OPENCODE_CONFIG",
-        "${OCF_REMOTE_FRAMEWORK_CONFIG_PATH}/opencode/config.json",
+        "${OCF_LOCAL_REPO_ROOT:-${PWD}}/.opencode/config.json",
     ),
     compose_mount_fragment="\n".join(
         [
@@ -301,7 +393,10 @@ OPENCODE_TOOL_SPEC = ToolSpec(
     context_files=("AGENTS.md",),
     acp=AcpSpec(args=("acp",), unsupported_remediation=""),
     tui_args=("--standalone",),
-    legacy_env_lines=(_OPENCODE_LEGACY_TUI_ENV_LINE,),
+    legacy_env_lines=(
+        _OPENCODE_LEGACY_TUI_ENV_LINE,
+        _OPENCODE_LEGACY_CONFIG_ENV_LINE,
+    ),
     mirror_host_auth=False,
     json_env_vars=("OPENCODE_CLI_CONFIG_CONTENT",),
     model_env_stack=True,
@@ -330,7 +425,6 @@ QWEN_TOOL_SPEC = ToolSpec(
     compose_mount_fragment="\n".join(
         [
             _mount(_QWEN_GLOBAL_FILE_MOUNT),
-            _mount(_QWEN_FRAMEWORK_SETTINGS_MOUNT),
             _nuts_mount("common", _QWEN_CONFIG_DIRNAME),
             _nuts_mount("qwen", _QWEN_CONFIG_DIRNAME),
         ]
@@ -347,11 +441,12 @@ QWEN_TOOL_SPEC = ToolSpec(
     stub_relpath=("qwen", "stubs", "stub-qwen-settings.json"),
     context_files=("QWEN.md", "AGENTS.md"),
     acp=AcpSpec(args=("--acp",), unsupported_remediation=""),
+    legacy_mount_lines=(_QWEN_LEGACY_FRAMEWORK_SETTINGS_MOUNT,),
     model_env_stack=True,
 )
 
-DSH_TOOL_SPEC = ToolSpec(
-    name="dsh",
+DSH_FREEHAND_TOOL_SPEC = ToolSpec(
+    name="dsh-freehand",
     binary="dsh",
     config_dirname=_DSH_CONFIG_DIRNAME,
     # The dsh launcher stops collecting its own flags at the first
@@ -375,42 +470,79 @@ DSH_TOOL_SPEC = ToolSpec(
         dockerfile_snippet=_DSH_DOCKERFILE_INSTALL,
         build_args=("OCF_AGENT_VERSION",),
     ),
+    # DSH_HOME stays pinned to /home/${REMOTE_USER}/.dsh: that is where
+    # the system-layer file binds land, and the acp-sandbox router
+    # reads the user's home patch from $DSH_HOME (root process env,
+    # inherited) to pass it to every child. What is GONE vs the retired
+    # in-tree flavor is the dsh-home named volume: children get their
+    # own DSH_HOME under <repo>/.dsh/state (on the project mount) from
+    # the router, and the root's own state rides the runtime_data bind
+    # at /home/${REMOTE_USER}.
     compose_env_fragment=_env_line("DSH_HOME", "/home/${REMOTE_USER}/.dsh"),
     compose_mount_fragment="\n".join(
         [
-            _mount(_DSH_GLOBAL_SETTINGS_MOUNT),
+            _mount(_DSH_HOME_PATCH_MOUNT),
             _mount(_DSH_AUTH_MOUNT),
-            _nuts_mount("common", _DSH_CONFIG_DIRNAME),
-            _nuts_mount("dsh", _DSH_CONFIG_DIRNAME),
         ]
     ),
     env_template_fragment=(
-        "OCF_AGENT_TOOL=dsh\n"
+        "OCF_AGENT_TOOL=dsh-freehand\n"
         "OCF_GLOBAL_CONFIG_PATH={{OCF_GLOBAL_CONFIG_PATH}}\n"
-        "OCF_GLOBAL_AUTH_PATH={{OCF_GLOBAL_AUTH_PATH}}"
+        "OCF_GLOBAL_AUTH_PATH={{OCF_GLOBAL_AUTH_PATH}}\n"
+        "# Provider keys for the system layer's apiKeyEnv references\n"
+        "# (see ~/.dsh/cordis.patch.yml or its framework stub). Every\n"
+        "# variable set here reaches the container via the launch --env\n"
+        "# pass-through and is inherited by every session child. The\n"
+        "# stub ships the zai route, so uncomment to enable it:\n"
+        "# ZAI_TOKEN=\n"
     ),
     framework_config_subdir="dsh",
     global_config_base="home",
     global_config_is_dir=False,
-    global_config_relpath=(".dsh", "settings.yaml"),
+    global_config_relpath=(".dsh", "cordis.patch.yml"),
     global_env_relpath=(".dsh", ".env"),
     auth_relpath=(".dsh", ".credentials.yaml"),
-    stub_relpath=("dsh", "stubs", "stub-credentials.yaml"),
+    stub_relpath=("dsh", "stubs", "stub-cordis.patch.yml"),
+    auth_stub_relpath=("dsh", "stubs", "stub-credentials.yaml"),
     context_files=("AGENTS.md", "CLAUDE.md"),
     auth_base="home",
     acp=AcpSpec(
-        args=(),
-        unsupported_remediation=(
-            "Run the Web UI instead: ocframework launch --tool dsh --server "
-            "(dsh has no ACP/stdio mode)."
+        # The root process: the stock acp bridge row is disabled by the
+        # project-layer root.patch.yml, which mounts the acp-sandbox
+        # router from the materialized tool content. Paths are
+        # cwd-relative (the container working_dir is the project root;
+        # dsh resolves patch paths against the process cwd), which
+        # keeps the args free of host-specific absolutes.
+        args=("acp", "--patch", ".dsh/root.patch.yml"),
+        unsupported_remediation="",
+    ),
+    content_source=ExternalContent(
+        git_spec="git@github.com:dzharikhin/dsh-freehand.git",
+        paths=(
+            "AGENTS.md",
+            "cordis.patch.yml",
+            "package.json",
+            "promoted.txt",
+            "root.patch.yml",
+            "plugins",
+        ),
+        gitignore_extra=(
+            # dsh-freehand runtime state: child DSH_HOME, session
+            # store, logs, registry, the control-socket pointer.
+            "state/",
+            # pnpm promotions (pnpm add) write the lockfile beside
+            # node_modules/.
+            "pnpm-lock.yaml",
         ),
     ),
+    runtime_data_subdirs=(".dsh",),
+    mounts_nuts=False,
 )
 
 SUPPORTED_TOOLS: Dict[str, ToolSpec] = {
     OPENCODE_TOOL_SPEC.name: OPENCODE_TOOL_SPEC,
     QWEN_TOOL_SPEC.name: QWEN_TOOL_SPEC,
-    DSH_TOOL_SPEC.name: DSH_TOOL_SPEC,
+    DSH_FREEHAND_TOOL_SPEC.name: DSH_FREEHAND_TOOL_SPEC,
 }
 
 DEFAULT_TOOL = "opencode"
@@ -457,7 +589,7 @@ def get_tool_spec(name: str) -> ToolSpec:
     """Return the ToolSpec for a tool name.
 
     Args:
-        name: tool identifier ("opencode" | "qwen" | "dsh").
+        name: tool identifier ("opencode" | "qwen" | "dsh-freehand").
 
     Returns:
         The frozen ToolSpec for the requested tool.

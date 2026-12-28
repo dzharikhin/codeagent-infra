@@ -12,11 +12,12 @@ Framework for attaching AI coding agents to existing projects safely.
 
 See [vision.md](vision.md) for project goals, scope, and architecture.
 
-> **Roadmap:** the agent tool is becoming configurable (`opencode` | `qwen` |
-> `dsh`) as part of a 3-part restructure (sandbox / agent integration /
-> nuts-and-bolts). Design and implementation plan:
-> [tool-adoption.md](tool-adoption.md); third-tool plan:
-> [dsh.md](dsh.md).
+> **Tools:** the framework supports **profiles** (`opencode`, `qwen` —
+> vanilla tool + sandbox contract, template content shipped by the
+> framework) and **flavors** (`dsh-freehand` — a standalone tool
+> repository whose project layer is materialized into the config
+> worktree from a local clone; see AGENTS.md → Project Template
+> Layering).
 
 ## Requirements
 
@@ -112,7 +113,12 @@ scripts).
 
 The `init` command generates `.opencode/.env` with placeholder values. Edit this file to configure environment variables for your project.
 
-You can also use a global environment file at `~/.config/opencode/.env` for opencode projects (on Unix-like systems) or `%APPDATA%\opencode\.env` on Windows; qwen projects use `~/.qwen/.env`, dsh projects use `~/.dsh/.env`. This file is automatically loaded if present, with the lowest priority.
+You can also use a **framework env file** at `~/.config/ocframework/.env` (or `$XDG_CONFIG_HOME/ocframework/.env`): machine-wide values shared by every harness, loaded with the lowest priority. It has two host-side roles beyond shared variables:
+
+- `OCF_AGENT_TOOL=dsh-freehand` there is the **machine-default tool** — the default of `init`'s tool prompt and the launch target when a project carries several harnesses and neither `--tool` nor `-e OCF_AGENT_TOOL=...` names one (an unsupported name is a warning, never an error).
+- `OCF_TOOLS_DIR` and `OCF_<TOOL>_SOURCE` (e.g. `OCF_DSH_FREEHAND_SOURCE`) there configure **tool-repo clone resolution** for every host command (`init`/`reconfigure`/`launch`/`diff`); the process environment wins over the file, and these keys never reach the container. Interpolation works (`${HOME}/tools`, `${VAR:-default}`).
+
+A per-tool global environment file is also auto-loaded: `~/.config/opencode/.env` for opencode projects (on Unix-like systems) or `%APPDATA%\opencode\.env` on Windows; qwen projects use `~/.qwen/.env`, dsh-freehand projects use `~/.dsh/.env`. This file is automatically loaded if present, with the next-lowest priority.
 
 At launch time, you can override environment variables:
 
@@ -125,10 +131,13 @@ ocframework launch -e API_KEY=secret123 -e DEBUG=true
 ```
 
 Environment precedence (lowest to highest):
-1. Global env file (`~/.config/opencode/.env` for opencode, `~/.qwen/.env` for qwen, `~/.dsh/.env` for dsh; auto-loaded)
-2. Base `.opencode/.env` file
-3. Override file (`--env-file`)
-4. Command-line variables (`-e KEY=VALUE`)
+1. Framework env file (`~/.config/ocframework/.env` — machine-wide; tool-source
+keys are host-side only and never reach the container)
+2. Global env file (`~/.config/opencode/.env` for opencode, `~/.qwen/.env` for qwen,
+`~/.dsh/.env` for dsh-freehand; auto-loaded)
+3. Base `.opencode/.env` file
+4. Override file (`--env-file`)
+5. Command-line variables (`-e KEY=VALUE`)
 
 The framework supports variable interpolation in `.env` files: `$VAR`, `${VAR}`, and `${VAR:-default}` syntax.
 
@@ -285,7 +294,8 @@ ocframework
 Both print version info, framework repo path, and the global config/auth
 status for every supported tool: opencode config dir + `auth.json` (host-side
 detection only — the sandbox always uses the framework stub), qwen
-`~/.qwen/settings.json`, dsh `~/.dsh/settings.yaml` + `~/.dsh/.credentials.yaml`
+`~/.qwen/settings.json`, dsh-freehand `~/.dsh/cordis.patch.yml` +
+`~/.dsh/.credentials.yaml`
 (found/path, or expected path when missing).
 
 ### Remove the Container
@@ -329,20 +339,22 @@ Set `OPENCODE_SERVER_PASSWORD` in `.opencode/.env` to enable HTTP basic auth
 on the server (on OpenCode 2 the username is fixed to `opencode`).
 
 The `--server` shorthand wraps the per-tool serve command and publishes the
-tool's container port (opencode 4096, qwen Web Shell 4170, dsh Web UI 3080).
+tool's container port (opencode 4096, qwen Web Shell 4170, dsh-freehand Web UI 3080).
 For qwen the framework auto-generates a `QWEN_SERVER_TOKEN` when none is set.
-For dsh there is no TUI and no framework-managed token: it prints a one-time
-`?token=…` URL at startup that you copy into the browser, and plain
-`ocframework launch --tool dsh` (without `--server`) exits with a usage error
-by design. See the generated `<config-dir>/README.md` for the exact commands.
+For dsh-freehand there is no TUI and no framework-managed token: it prints
+a one-time `?token=…` URL at startup that you copy into the browser, and
+plain `ocframework launch --tool dsh-freehand` (without `--server`) exits
+with a usage error by design. See the generated `<config-dir>/README.md`
+for the exact commands.
 
 ### Connect an Editor (ACP)
 
 `ocframework launch --acp <postfix>` runs the sandboxed agent in ACP (Agent
 Client Protocol) mode: the editor speaks JSON-RPC to the agent over stdio, while the
 container, mounts, env layers and ports stay exactly as in a normal launch.
-Supported for opencode and qwen; dsh has no stdio mode (use `--server` and the
-Web UI instead).
+All supported tools speak ACP. dsh-freehand's ACP mode runs the acp-sandbox
+session router (one child dsh per editor session, each with its own
+`DSH_HOME` under `.dsh/state/`).
 
 ```sh
 ocframework launch --tool opencode --acp zed

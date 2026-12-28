@@ -1940,7 +1940,7 @@ class TestReconcileAgentInstall:
 
     def test_noop_for_dockerfile_installed_tools(self):
         """qwen/dsh install via Dockerfile snippets: nothing to do."""
-        for tool in ("qwen", "dsh"):
+        for tool in ("qwen", "dsh-freehand"):
             dev = {"features": {}}
             assert (
                 DevcontainerGenerator.reconcile_agent_install(dev, get_tool_spec(tool))
@@ -1973,15 +1973,15 @@ class TestRebuildAgentEnvLines:
         assert legacy not in out
 
     def test_restores_missing_agent_env_lines(self):
-        """A harness missing a managed agent env entry (e.g. a v1-era
+        """A harness missing a managed agent env entry (e.g. a stale
         file without OPENCODE_CONFIG) regains it before the
         OCF_LOCAL_REPO_ROOT line, matching a fresh render."""
         fresh = TemplateHandler.render_compose_template(
             self.REPO, [], agent_tool="opencode"
         )
         stale = fresh.replace(
-            "      - OPENCODE_CONFIG=${OCF_REMOTE_FRAMEWORK_CONFIG_PATH}"
-            "/opencode/config.json\n",
+            "      - OPENCODE_CONFIG="
+            "${OCF_LOCAL_REPO_ROOT:-${PWD}}/.opencode/config.json\n",
             "",
         )
         stale = stale.replace(
@@ -1998,14 +1998,65 @@ class TestRebuildAgentEnvLines:
             "      - OCF_LOCAL_REPO_ROOT="
         )
 
+    def test_strips_legacy_framework_config_env_line(self):
+        """A pre-project-template harness carries OPENCODE_CONFIG pointing
+        at the framework-config mount; the reconciler strips it and
+        injects the worktree line."""
+        fresh = TemplateHandler.render_compose_template(
+            self.REPO, [], agent_tool="opencode"
+        )
+        legacy = (
+            "      - OPENCODE_CONFIG="
+            "${OCF_REMOTE_FRAMEWORK_CONFIG_PATH}/opencode/config.json\n"
+        )
+        stale = fresh.replace(
+            "      - OPENCODE_CONFIG=${OCF_LOCAL_REPO_ROOT:-${PWD}}"
+            "/.opencode/config.json\n",
+            legacy,
+        )
+        out = self._rebuild(stale)
+        assert legacy not in out
+        assert (
+            "      - OPENCODE_CONFIG="
+            "${OCF_LOCAL_REPO_ROOT:-${PWD}}/.opencode/config.json" in out
+        )
+
+    def test_strips_legacy_qwen_framework_settings_mount(self):
+        """A pre-template qwen harness mounts the framework settings file
+        as the container-global settings; the reconciler strips the
+        stale line (a missing bind source would create a directory at
+        the target)."""
+        fresh = TemplateHandler.render_compose_template(
+            self.REPO, [], agent_tool="qwen"
+        )
+        stale = fresh.replace(
+            "      - ${OCF_LOCAL_FRAMEWORK_PATH}/framework-config/qwen/"
+            "qwen-settings.json:/home/${REMOTE_USER}/.qwen/settings.json:ro\n",
+            "",
+        )
+        # A stale harness still carrying the removed mount line loses it.
+        with_legacy = fresh.replace(
+            "      - ${OCF_LOCAL_FRAMEWORK_PATH}/framework-nuts-and-bolts/common:",
+            "      - ${OCF_LOCAL_FRAMEWORK_PATH}/framework-config/qwen/"
+            "qwen-settings.json:/home/${REMOTE_USER}/.qwen/settings.json:ro\n"
+            "      - ${OCF_LOCAL_FRAMEWORK_PATH}/framework-nuts-and-bolts/common:",
+        )
+        out = ComposeGenerator.rebuild_features(
+            with_legacy, self.REPO, [], agent_tool="qwen"
+        )
+        assert "qwen-settings.json:/home" not in out
+        assert out == ComposeGenerator.rebuild_features(
+            stale, self.REPO, [], agent_tool="qwen"
+        )
+
     def test_never_rewrites_existing_agent_env_lines(self):
         """An existing (hand-edited) agent env entry survives as-is."""
         fresh = TemplateHandler.render_compose_template(
             self.REPO, [], agent_tool="opencode"
         )
         edited = fresh.replace(
-            "      - OPENCODE_CONFIG=${OCF_REMOTE_FRAMEWORK_CONFIG_PATH}"
-            "/opencode/config.json",
+            "      - OPENCODE_CONFIG="
+            "${OCF_LOCAL_REPO_ROOT:-${PWD}}/.opencode/config.json",
             "      - OPENCODE_CONFIG=/custom/config.json",
         )
         out = self._rebuild(edited)
@@ -2239,7 +2290,7 @@ class TestReconcileAuthStub:
         )
         assert "OCF_GLOBAL_AUTH_PATH=/host/auth.json" in env_path.read_text()
 
-    def test_dsh_auth_path_untouched(self, tmp_path: Path, monkeypatch):
+    def test_dsh_freehand_auth_path_untouched(self, tmp_path: Path, monkeypatch):
         """Mirroring tools keep their credentials value."""
         self._hosts(monkeypatch)
         framework = self._seed_framework(tmp_path)
@@ -2248,7 +2299,7 @@ class TestReconcileAuthStub:
         )
 
         features.reconcile_env_for_features(
-            env_path, [], models_enabled=False, agent_tool="dsh"
+            env_path, [], models_enabled=False, agent_tool="dsh-freehand"
         )
         assert (
             "OCF_GLOBAL_AUTH_PATH=/home/alice/.dsh/.credentials.yaml"
@@ -3035,8 +3086,8 @@ class TestModelsFeaturePromptGating:
         features.prompt_feature_changes([], agent_tool="qwen")
         assert "models" in self.asked
 
-    def test_hidden_for_dsh(self):
-        selected, _, _ = features.prompt_feature_changes([], agent_tool="dsh")
+    def test_hidden_for_dsh_freehand(self):
+        selected, _, _ = features.prompt_feature_changes([], agent_tool="dsh-freehand")
         assert "models" not in self.asked
         assert "models" not in selected
 

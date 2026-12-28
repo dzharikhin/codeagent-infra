@@ -12,13 +12,30 @@ from pathlib import Path
 import pytest
 import typer
 
-from opencode_framework.agent.registry import DSH_TOOL_SPEC, OPENCODE_TOOL_SPEC
+from opencode_framework.agent.registry import DSH_FREEHAND_TOOL_SPEC, OPENCODE_TOOL_SPEC
+from opencode_framework.agent.template import read_template_lock
 from opencode_framework.cli.app import (
     _build_image,
     _parse_image_name_from_build_json,
     _per_tool_image_tag,
 )
 from opencode_framework.exceptions import PortAllocationError
+
+
+@pytest.fixture(autouse=True)
+def _no_project_template(monkeypatch):
+    """Disable the project-layer machinery for CLI wiring tests.
+
+    The real framework repo (editable install) ships project templates,
+    which would make launch's mandatory-project-layer validation and
+    reconfigure's template sync fire on the synthetic harnesses these
+    tests build. Tests exercising the template machinery monkeypatch
+    ``_framework_repo_path`` back to a fixture repo themselves.
+    """
+    import importlib
+
+    app_module = importlib.import_module("opencode_framework.cli.app")
+    monkeypatch.setattr(app_module, "_framework_repo_path", lambda: None)
 
 
 def run_cli(args: list[str] | None = None) -> subprocess.CompletedProcess:
@@ -76,7 +93,7 @@ class TestWarnJsonEnvVars:
 
     def test_non_json_tool_is_silent(self, capsys):
         app = self._app()
-        app._warn_json_env_vars({"DSH_HOME": "/x"}, DSH_TOOL_SPEC)
+        app._warn_json_env_vars({"DSH_HOME": "/x"}, DSH_FREEHAND_TOOL_SPEC)
         assert "Warning" not in capsys.readouterr().out
 
 
@@ -143,19 +160,19 @@ class TestVersionOutput:
         assert result.returncode == 0
         assert "qwen global settings found:" in result.stdout
 
-    def test_version_shows_dsh_detection(self):
-        """Version output should show dsh settings and credentials detection."""
+    def test_version_shows_dsh_freehand_detection(self):
+        """Version output should show dsh-freehand settings detection."""
         result = run_cli(["--version"])
         assert result.returncode == 0
-        assert "dsh global settings found:" in result.stdout
-        assert "dsh credentials found:" in result.stdout
+        assert "dsh-freehand global settings found:" in result.stdout
+        assert "dsh-freehand credentials found:" in result.stdout
         assert (
-            "dsh global settings path:" in result.stdout
-            or "expected dsh global settings path:" in result.stdout
+            "dsh-freehand global settings path:" in result.stdout
+            or "expected dsh-freehand global settings path:" in result.stdout
         )
         assert (
-            "dsh credentials path:" in result.stdout
-            or "expected dsh credentials path:" in result.stdout
+            "dsh-freehand credentials path:" in result.stdout
+            or "expected dsh-freehand credentials path:" in result.stdout
         )
 
 
@@ -301,6 +318,12 @@ class TestLaunchCommand:
 
         (tmp_path / ".opencode").mkdir()
         (tmp_path / ".opencode" / ".env").write_text("OCF_AGENT_TOOL=opencode\n")
+        # The real framework repo ships an opencode project template, so
+        # launch's mandatory-project-layer check fires before the
+        # devcontainer.json check this test targets; satisfy it.
+        (tmp_path / ".opencode" / ".ocf-template.lock").write_text(
+            '{"framework_commit": "0"}\n'
+        )
 
         result = subprocess.run(
             [sys.executable, "-m", "opencode_framework", "launch"],
@@ -468,7 +491,7 @@ class TestReconfigure:
 
         assert result.exit_code == 1
         assert "multiple framework config directories found" in result.output
-        assert "pass --tool (opencode | qwen | dsh)" in result.output
+        assert "pass --tool (opencode | qwen | dsh-freehand)" in result.output
 
     def test_reconfigure_builds_and_saves_image_id(self, tmp_path: Path, monkeypatch):
         """reconfigure always rebuilds and persists the image ID."""
@@ -1541,7 +1564,7 @@ class TestLaunchAcp:
         tool: str = "opencode",
         ports_block: str = "",
     ) -> Path:
-        dirname = {"dsh": ".dsh", "qwen": ".qwen"}.get(tool, ".opencode")
+        dirname = {"dsh-freehand": ".dsh", "qwen": ".qwen"}.get(tool, ".opencode")
         config = tmp_path / dirname
         config.mkdir()
         compose = f"services:\n  {tool}:\n    container_name: ocf_repo\n"
@@ -1549,6 +1572,12 @@ class TestLaunchAcp:
             compose += ports_block
         (config / "docker-compose.yaml").write_text(compose)
         (config / ".env").write_text(f"REMOTE_USER=root\nOCF_AGENT_TOOL={tool}\n")
+        if tool == "dsh-freehand":
+            # External tools carry a mandatory project layer: the lock
+            # makes the synthetic harness launchable.
+            (config / ".ocf-template.lock").write_text(
+                '{"source_commit": "' + "0" * 40 + '"}\n'
+            )
         return config
 
     def _patch_launch_deps(
@@ -1968,19 +1997,25 @@ class TestLaunchAcp:
         assert "init --force" in result.output
         assert captured == []
 
-    def test_acp_rejected_for_dsh(self, tmp_path: Path, monkeypatch):
-        """dsh has no ACP mode: hard error with a --server remediation."""
-        self._setup_repo(tmp_path, tool="dsh")
+    def test_acp_supported_for_dsh_freehand(self, tmp_path: Path, monkeypatch):
+        """dsh-freehand ACP mode runs the root router command; no
+        remediation. The acp subcommand plus the cwd-relative project
+        patch is the whole argv (no --profile: root.patch.yml mounts
+        the router over the shipped acp profile)."""
+        self._setup_repo(tmp_path, tool="dsh-freehand")
         app_module, captured, _, _, _ = self._patch_launch_deps(
-            monkeypatch, tmp_path, tool="dsh"
+            monkeypatch, tmp_path, tool="dsh-freehand"
         )
 
         result = self._invoke(app_module, ["launch", "--acp", "zed"])
 
-        assert result.exit_code == 1
-        assert "does not support ACP mode" in result.output
-        assert "--server" in result.output
-        assert captured == []
+        assert result.exit_code == 0
+        assert "does not support ACP mode" not in result.output
+        assert captured  # the docker compose run happened
+        run_args = captured[0] if isinstance(captured[0], list) else []
+        assert "acp" in run_args
+        assert ".dsh/root.patch.yml" in run_args
+        assert "--profile" not in run_args
 
     def test_acp_rejects_server_combination(self, tmp_path: Path, monkeypatch):
         """--acp and --server are mutually exclusive."""
@@ -2127,7 +2162,7 @@ class TestInitToolOption:
 
         assert result.exit_code == 1
         assert "Unsupported agent tool" in result.output
-        assert "dsh, opencode, qwen" in result.output
+        assert "dsh-freehand, opencode, qwen" in result.output
         assert "Preflight" not in result.output
 
 
@@ -2135,13 +2170,17 @@ class TestLaunchToolSpec:
     """Tests for per-tool launch behavior driven by OCF_AGENT_TOOL."""
 
     def _setup_repo(self, tmp_path: Path, service: str = "opencode") -> Path:
-        dirname = {"dsh": ".dsh", "qwen": ".qwen"}.get(service, ".opencode")
+        dirname = {"dsh-freehand": ".dsh", "qwen": ".qwen"}.get(service, ".opencode")
         config = tmp_path / dirname
         config.mkdir()
         (config / "docker-compose.yaml").write_text(
             f"services:\n  {service}:\n    container_name: ocf_repo\n"
         )
         (config / ".env").write_text(f"REMOTE_USER=root\nOCF_AGENT_TOOL={service}\n")
+        if service == "dsh-freehand":
+            (config / ".ocf-template.lock").write_text(
+                '{"source_commit": "' + "0" * 40 + '"}\n'
+            )
         return config
 
     def _patch_launch_deps(self, monkeypatch, tmp_path: Path, tool_env=None):
@@ -2350,24 +2389,28 @@ class TestLaunchToolSpec:
         assert "qwen serve will be available at http://127.0.0.1:5000" in result.output
 
     def test_dsh_bare_launch_runs_bare_binary(self, tmp_path: Path, monkeypatch):
-        """Plain dsh launch runs bare `dsh` (documented usage-error dead end)."""
-        self._setup_repo(tmp_path, service="dsh")
+        """Plain dsh-freehand launch targets the compose service (the
+        tool name); the bare `dsh` binary comes from the entrypoint
+        (documented usage-error dead end)."""
+        self._setup_repo(tmp_path, service="dsh-freehand")
         app_module, captured = self._patch_launch_deps(
-            monkeypatch, tmp_path, {"OCF_AGENT_TOOL": "dsh"}
+            monkeypatch, tmp_path, {"OCF_AGENT_TOOL": "dsh-freehand"}
         )
 
         result = self._invoke(app_module, ["launch"])
 
         assert result.exit_code == 0
         assert len(captured) == 1
-        assert captured[0][-1] == "dsh"
+        # The service is the tool name, never the binary (compose run
+        # resolves the service; the entrypoint supplies `dsh`).
+        assert captured[0][-1] == "dsh-freehand"
         assert "--publish" not in captured[0]
 
     def test_dsh_server_command_and_port(self, tmp_path: Path, monkeypatch):
         """--server with dsh publishes to 3080 and runs the web serve args."""
-        self._setup_repo(tmp_path, service="dsh")
+        self._setup_repo(tmp_path, service="dsh-freehand")
         app_module, captured = self._patch_launch_deps(
-            monkeypatch, tmp_path, {"OCF_AGENT_TOOL": "dsh"}
+            monkeypatch, tmp_path, {"OCF_AGENT_TOOL": "dsh-freehand"}
         )
 
         result = self._invoke(app_module, ["launch", "--server=5000"])
@@ -2378,7 +2421,7 @@ class TestLaunchToolSpec:
         assert "5000:3080" in publish_pairs
         tail = cmd[-7:]
         assert tail == [
-            "dsh",
+            "dsh-freehand",
             "web",
             "--patch",
             "/opt/ocframework/config/dsh/web-bind-all.patch.yml",
@@ -2386,12 +2429,13 @@ class TestLaunchToolSpec:
             "--port",
             "3080",
         ]
+        # The service is the tool name; the entrypoint supplies `dsh`.
 
     def test_dsh_server_generates_no_token(self, tmp_path: Path, monkeypatch):
         """dsh manages its own one-time URL token; the framework injects none."""
-        self._setup_repo(tmp_path, service="dsh")
+        self._setup_repo(tmp_path, service="dsh-freehand")
         app_module, captured = self._patch_launch_deps(
-            monkeypatch, tmp_path, {"OCF_AGENT_TOOL": "dsh"}
+            monkeypatch, tmp_path, {"OCF_AGENT_TOOL": "dsh-freehand"}
         )
 
         result = self._invoke(app_module, ["launch", "--server=5000"])
@@ -2402,19 +2446,22 @@ class TestLaunchToolSpec:
 
     def test_dsh_server_url_wording(self, tmp_path: Path, monkeypatch):
         """--server with dsh echoes the dsh serve URL."""
-        self._setup_repo(tmp_path, service="dsh")
+        self._setup_repo(tmp_path, service="dsh-freehand")
         app_module, captured = self._patch_launch_deps(
-            monkeypatch, tmp_path, {"OCF_AGENT_TOOL": "dsh"}
+            monkeypatch, tmp_path, {"OCF_AGENT_TOOL": "dsh-freehand"}
         )
 
         result = self._invoke(app_module, ["launch", "--server=5000"])
 
         assert result.exit_code == 0
-        assert "dsh serve will be available at http://127.0.0.1:5000" in result.output
+        assert (
+            "dsh-freehand serve will be available at http://127.0.0.1:5000"
+            in result.output
+        )
 
     def test_global_env_path_follows_dsh_tool(self, tmp_path: Path, monkeypatch):
         """launch loads the global .env from the dsh tool's path."""
-        self._setup_repo(tmp_path, service="dsh")
+        self._setup_repo(tmp_path, service="dsh-freehand")
         app_module, _ = self._patch_launch_deps(monkeypatch, tmp_path)
         load_calls: list = []
 
@@ -2435,13 +2482,19 @@ class TestLaunchToolSelection:
     """Tests for launch config-directory selection (--tool / auto-detect)."""
 
     def _make_config(self, tmp_path: Path, tool: str) -> Path:
-        dirname = {"dsh": ".dsh", "qwen": ".qwen"}.get(tool, ".opencode")
+        dirname = {"dsh-freehand": ".dsh", "qwen": ".qwen"}.get(tool, ".opencode")
         config = tmp_path / dirname
         config.mkdir()
         (config / "docker-compose.yaml").write_text(
             f"services:\n  {tool}:\n    container_name: ocf_repo\n"
         )
         (config / ".env").write_text(f"REMOTE_USER=root\nOCF_AGENT_TOOL={tool}\n")
+        if tool == "dsh-freehand":
+            # External tools carry a mandatory project layer: the lock
+            # makes the synthetic harness launchable.
+            (config / ".ocf-template.lock").write_text(
+                '{"source_commit": "' + "0" * 40 + '"}\n'
+            )
         return config
 
     def _patch_launch_deps(self, monkeypatch, tmp_path: Path):
@@ -2518,7 +2571,7 @@ class TestLaunchToolSelection:
         assert result.exit_code == 1
         assert "multiple framework config directories found" in result.output
         assert ".opencode, .qwen" in result.output
-        assert "pass --tool (opencode | qwen | dsh)" in result.output
+        assert "pass --tool (opencode | qwen | dsh-freehand)" in result.output
         assert captured == []
 
     def test_three_valid_configs_non_interactive_error(
@@ -2527,14 +2580,14 @@ class TestLaunchToolSelection:
         """Three valid configs list every dir in tool-sorted order."""
         self._make_config(tmp_path, "opencode")
         self._make_config(tmp_path, "qwen")
-        self._make_config(tmp_path, "dsh")
+        self._make_config(tmp_path, "dsh-freehand")
         app_module, captured = self._patch_launch_deps(monkeypatch, tmp_path)
 
         result = self._invoke(app_module, ["launch"])
 
         assert result.exit_code == 1
-        assert ".dsh, .opencode, .qwen" in result.output
-        assert "pass --tool (opencode | qwen | dsh)" in result.output
+        assert ".dsh, .opencode, .qwen" in result.output  # tool-sorted dirnames
+        assert "pass --tool (opencode | qwen | dsh-freehand)" in result.output
         assert captured == []
 
     def test_tool_flag_with_missing_config_errors(self, tmp_path: Path, monkeypatch):
@@ -2585,13 +2638,19 @@ class TestLaunchDirtyConfig:
     """Tests for the uncommitted-changes guard on the config worktree."""
 
     def _make_config(self, tmp_path: Path, tool: str = "opencode") -> Path:
-        dirname = {"dsh": ".dsh", "qwen": ".qwen"}.get(tool, ".opencode")
+        dirname = {"dsh-freehand": ".dsh", "qwen": ".qwen"}.get(tool, ".opencode")
         config = tmp_path / dirname
         config.mkdir()
         (config / "docker-compose.yaml").write_text(
             f"services:\n  {tool}:\n    container_name: ocf_repo\n"
         )
         (config / ".env").write_text(f"REMOTE_USER=root\nOCF_AGENT_TOOL={tool}\n")
+        if tool == "dsh-freehand":
+            # External tools carry a mandatory project layer: the lock
+            # makes the synthetic harness launchable.
+            (config / ".ocf-template.lock").write_text(
+                '{"source_commit": "' + "0" * 40 + '"}\n'
+            )
         return config
 
     def _patch_launch_deps(
@@ -2853,7 +2912,7 @@ class _FakeProcess:
 class TestPerToolImageTag:
     """Tests for per-tool image tag construction."""
 
-    @pytest.mark.parametrize("tool", ["opencode", "qwen", "dsh"])
+    @pytest.mark.parametrize("tool", ["opencode", "qwen", "dsh-freehand"])
     def test_tag_format(self, tool):
         assert _per_tool_image_tag("myrepo", tool) == f"ocf-myrepo-{tool}:latest"
 
@@ -3021,7 +3080,7 @@ class TestBuildImageTwoStep:
         assert commands[1][commands[1].index("--image-name") + 1] == expected_tag
         assert tag == expected_tag
 
-    @pytest.mark.parametrize("tool", ["opencode", "qwen", "dsh"])
+    @pytest.mark.parametrize("tool", ["opencode", "qwen", "dsh-freehand"])
     def test_tag_is_per_tool(self, tmp_path: Path, monkeypatch, tool):
         """The applied tag carries the tool name."""
         config_dir = self._make_config(tmp_path, tool)
@@ -3950,3 +4009,618 @@ class TestLaunchSshMounts:
         assert result.exit_code == 0
         assert "SSH: ~/.ssh mounted read-only (1 file(s))" in result.output
         assert "agent forwarded" not in result.output
+
+
+class TestProjectLayer:
+    """Tests for the mandatory project layer (template materialize/sync).
+
+    These tests monkeypatch ``_framework_repo_path`` to a fixture
+    framework repo shipping an opencode project template, overriding the
+    autouse disable fixture.
+    """
+
+    TEMPLATE_CONFIG = '{"model": "glm-5.3"}\n'
+
+    @pytest.fixture
+    def framework_repo(self, tmp_path: Path) -> Path:
+        """Framework repo shipping an opencode project template."""
+        import subprocess as sp
+
+        repo = tmp_path / "framework-repo"
+        repo.mkdir()
+        template = repo / "framework-config" / "opencode" / "project-template"
+        template.mkdir(parents=True)
+        (template / "config.json").write_text(self.TEMPLATE_CONFIG)
+        for args in (
+            ["init"],
+            ["config", "user.email", "test@example.com"],
+            ["config", "user.name", "Test"],
+            ["add", "-A"],
+            ["-c", "commit.gpgsign=false", "commit", "-m", "t"],
+        ):
+            sp.run(["git", *args], cwd=repo, check=True, capture_output=True)
+        return repo
+
+    @pytest.fixture
+    def harness(self, tmp_path: Path) -> Path:
+        """A minimal opencode config worktree (no lock)."""
+        config = tmp_path / ".opencode"
+        config.mkdir()
+        (config / "docker-compose.yaml").write_text(
+            "services:\n  opencode:\n    container_name: ocf_repo\n"
+        )
+        (config / ".env").write_text("REMOTE_USER=root\nOCF_AGENT_TOOL=opencode\n")
+        return config
+
+    def _patch_repo(self, monkeypatch, framework_repo: Path) -> None:
+        import importlib
+
+        app_module = importlib.import_module("opencode_framework.cli.app")
+        monkeypatch.setattr(app_module, "_framework_repo_path", lambda: framework_repo)
+        return app_module
+
+    def test_validate_hard_errors_without_lock(
+        self, tmp_path, monkeypatch, framework_repo, harness
+    ):
+        app_module = self._patch_repo(monkeypatch, framework_repo)
+        with pytest.raises(typer.Exit):
+            app_module._validate_project_layer(harness, OPENCODE_TOOL_SPEC)
+
+    def test_validate_passes_with_lock(
+        self, tmp_path, monkeypatch, framework_repo, harness
+    ):
+        app_module = self._patch_repo(monkeypatch, framework_repo)
+        (harness / ".ocf-template.lock").write_text('{"framework_commit": "0"}\n')
+        app_module._validate_project_layer(harness, OPENCODE_TOOL_SPEC)
+
+    def test_validate_noop_without_template(self, tmp_path, monkeypatch, harness):
+        app_module = self._patch_repo(monkeypatch, tmp_path)  # no template
+        app_module._validate_project_layer(harness, OPENCODE_TOOL_SPEC)
+
+    def test_sync_materializes_and_hints_commit(
+        self, tmp_path, monkeypatch, framework_repo, harness, capsys
+    ):
+        app_module = self._patch_repo(monkeypatch, framework_repo)
+        app_module._sync_project_layer(harness, OPENCODE_TOOL_SPEC)
+        out = capsys.readouterr().out
+        assert "config.json: added" in out
+        assert "git -C .opencode add -A" in out
+        assert (harness / "config.json").read_text() == self.TEMPLATE_CONFIG
+        assert read_template_lock(harness) is not None
+
+    def test_sync_noop_without_template(self, tmp_path, monkeypatch, harness, capsys):
+        app_module = self._patch_repo(monkeypatch, tmp_path)  # no template
+        app_module._sync_project_layer(harness, OPENCODE_TOOL_SPEC)
+        assert capsys.readouterr().out == ""
+
+    def test_reconfigure_syncs_project_layer(
+        self, tmp_path, monkeypatch, framework_repo, harness
+    ):
+        """``reconfigure`` runs the template sync (materializes the layer)."""
+
+        app_module = self._patch_repo(monkeypatch, framework_repo)
+        monkeypatch.setattr(
+            app_module,
+            "validate_runtime_context",
+            lambda cwd, config_dirname, repo_root=None: (True, ""),
+        )
+        monkeypatch.setattr(app_module, "get_repo_root", lambda cwd: tmp_path)
+        monkeypatch.setattr(app_module, "load_env_with_overrides", lambda **kw: {})
+        monkeypatch.setattr(app_module, "build_docker_env", lambda env, ctx: {})
+        monkeypatch.setattr(app_module, "load_image_id", lambda d: None)
+        monkeypatch.setattr(app_module, "_build_image", lambda *a, **kw: "sha256:fake")
+        monkeypatch.setattr(app_module, "save_image_id", lambda *a, **kw: None)
+        monkeypatch.setattr(
+            app_module,
+            "update_features",
+            lambda *a, **kw: None,
+        )
+        # Surgical patches: leave the real subprocess.run intact so the
+        # template sync's git operations (HEAD lookup, git show) work.
+        monkeypatch.setattr(
+            app_module, "_detect_docker_caps_or_exit", lambda *a, **kw: (False, "root")
+        )
+        monkeypatch.setattr(app_module, "_get_container_status", lambda *a, **kw: None)
+        monkeypatch.setattr(app_module, "_image_rebuild_reason", lambda *a, **kw: None)
+        monkeypatch.chdir(tmp_path)
+
+        from typer.testing import CliRunner
+
+        result = CliRunner().invoke(app_module.app, ["reconfigure", "--same"])
+        assert result.exit_code == 0, result.output
+        assert (harness / "config.json").read_text() == self.TEMPLATE_CONFIG
+        assert read_template_lock(harness) is not None
+
+    def test_warn_stale_template_prints_warning(
+        self, tmp_path, monkeypatch, framework_repo, harness, capsys
+    ):
+        app_module = self._patch_repo(monkeypatch, framework_repo)
+        app_module._sync_project_layer(harness, OPENCODE_TOOL_SPEC)
+        # Template drifts after the lock was written.
+        template_config = (
+            framework_repo
+            / "framework-config"
+            / "opencode"
+            / "project-template"
+            / "config.json"
+        )
+        template_config.write_text('{"model": "glm-5.4"}\n')
+        import subprocess as sp
+
+        sp.run(
+            ["git", "add", "-A"],
+            cwd=framework_repo,
+            check=True,
+            capture_output=True,
+        )
+        sp.run(
+            ["git", "-c", "commit.gpgsign=false", "commit", "-m", "drift"],
+            cwd=framework_repo,
+            check=True,
+            capture_output=True,
+        )
+
+        app_module._warn_stale_project_template(harness, OPENCODE_TOOL_SPEC)
+
+        out = capsys.readouterr().out
+        assert "differ from the locked version" in out
+        assert "config.json" in out
+        assert "ocframework reconfigure" in out
+
+    def test_warn_stale_template_silent_when_fresh(
+        self, tmp_path, monkeypatch, framework_repo, harness, capsys
+    ):
+        app_module = self._patch_repo(monkeypatch, framework_repo)
+        app_module._sync_project_layer(harness, OPENCODE_TOOL_SPEC)
+        app_module._warn_stale_project_template(harness, OPENCODE_TOOL_SPEC)
+        assert "differ from the locked version" not in capsys.readouterr().out
+
+    def test_warn_stale_template_silent_without_framework_repo(
+        self, tmp_path, monkeypatch, harness, capsys
+    ):
+        app_module = self._patch_repo(monkeypatch, tmp_path)  # no template
+        app_module._warn_stale_project_template(harness, OPENCODE_TOOL_SPEC)
+        assert capsys.readouterr().out == ""
+
+    def test_diff_reports_drift_without_writing(
+        self, tmp_path, monkeypatch, framework_repo, harness
+    ):
+        app_module = self._patch_repo(monkeypatch, framework_repo)
+        app_module._sync_project_layer(harness, OPENCODE_TOOL_SPEC)
+        # Template drifts after the lock was written.
+        template_config = (
+            framework_repo
+            / "framework-config"
+            / "opencode"
+            / "project-template"
+            / "config.json"
+        )
+        template_config.write_text('{"model": "glm-5.4"}\n')
+        import subprocess as sp
+
+        sp.run(
+            ["git", "add", "-A"],
+            cwd=framework_repo,
+            check=True,
+            capture_output=True,
+        )
+        sp.run(
+            ["git", "-c", "commit.gpgsign=false", "commit", "-m", "drift"],
+            cwd=framework_repo,
+            check=True,
+            capture_output=True,
+        )
+        import importlib
+
+        app_module = importlib.import_module("opencode_framework.cli.app")
+        monkeypatch.setattr(app_module, "get_repo_root", lambda cwd: tmp_path)
+        monkeypatch.chdir(tmp_path)
+
+        from typer.testing import CliRunner
+
+        result = CliRunner().invoke(app_module.app, ["diff", "--tool", "opencode"])
+        assert result.exit_code == 0, result.output
+        assert "fast-forward" in result.output
+        # Read-only: the worktree file and the lock are untouched.
+        assert (harness / "config.json").read_text() == self.TEMPLATE_CONFIG
+
+
+class TestExternalToolLayer:
+    """Tests for external flavors (dsh-freehand): spec-declared content.
+
+    These tests do NOT patch ``_framework_repo_path`` — external tools
+    never consult it. The autouse disable fixture is irrelevant; the
+    tool source is patched instead.
+    """
+
+    TOOL_FILES = {
+        "cordis.patch.yml": "# preset\n- id: hmr\n  disabled: false\n",
+        "root.patch.yml": "# root wiring\n- id: acp\n  disabled: true\n",
+        "package.json": '{"name": "dsh-freehand-project"}\n',
+    }
+
+    @pytest.fixture
+    def tool_repo(self, tmp_path: Path) -> Path:
+        import subprocess as sp
+
+        repo = tmp_path / "tool-repo"
+        repo.mkdir()
+        plugin = repo / "plugins" / "acp-sandbox"
+        plugin.mkdir(parents=True)
+        (plugin / "index.js").write_text("// router\n")
+        for name, content in self.TOOL_FILES.items():
+            (repo / name).write_text(content)
+        (repo / "README.md").write_text("# the tool's own readme\n")
+        for args in (
+            ["init"],
+            ["config", "user.email", "test@example.com"],
+            ["config", "user.name", "Test"],
+            ["add", "-A"],
+            ["-c", "commit.gpgsign=false", "commit", "-m", "tool"],
+        ):
+            sp.run(["git", *args], cwd=repo, check=True, capture_output=True)
+        return repo
+
+    @pytest.fixture
+    def dsh_harness(self, tmp_path: Path) -> Path:
+        config = tmp_path / ".dsh"
+        config.mkdir()
+        (config / "docker-compose.yaml").write_text(
+            "services:\n  dsh-freehand:\n    container_name: ocf_repo\n"
+        )
+        (config / ".env").write_text("REMOTE_USER=root\nOCF_AGENT_TOOL=dsh-freehand\n")
+        return config
+
+    def _patch_source(self, monkeypatch, tool_repo: Path):
+        import importlib
+
+        app_module = importlib.import_module("opencode_framework.cli.app")
+        monkeypatch.setattr(
+            app_module,
+            "resolve_source",
+            lambda spec, env=None, allow_clone=True: (tool_repo, []),
+        )
+        return app_module
+
+    def test_validate_requires_lock_without_framework_repo(
+        self, tmp_path, monkeypatch, dsh_harness
+    ):
+        """External tools carry a mandatory project layer by spec: the
+        check fires even when the framework repo is unavailable (the
+        autouse fixture disables it)."""
+        import importlib
+
+        app_module = importlib.import_module("opencode_framework.cli.app")
+        with pytest.raises(typer.Exit):
+            app_module._validate_project_layer(dsh_harness, DSH_FREEHAND_TOOL_SPEC)
+        (dsh_harness / ".ocf-template.lock").write_text(
+            '{"source_commit": "' + "0" * 40 + '"}\n'
+        )
+        app_module._validate_project_layer(dsh_harness, DSH_FREEHAND_TOOL_SPEC)
+
+    def test_sync_materializes_declared_paths(
+        self, tmp_path, monkeypatch, tool_repo, dsh_harness, capsys
+    ):
+        app_module = self._patch_source(monkeypatch, tool_repo)
+        app_module._sync_project_layer(dsh_harness, DSH_FREEHAND_TOOL_SPEC)
+        out = capsys.readouterr().out
+        assert "cordis.patch.yml: added" in out
+        assert "plugins/acp-sandbox/index.js: added" in out
+        assert (dsh_harness / "plugins" / "acp-sandbox" / "index.js").is_file()
+        # The tool repo's own files stay out of the project layer.
+        assert not (dsh_harness / "README.md").exists()
+        assert read_template_lock(dsh_harness) is not None
+
+    def test_sync_hard_errors_when_source_unresolvable(
+        self, tmp_path, monkeypatch, dsh_harness, capsys
+    ):
+        import importlib
+
+        app_module = importlib.import_module("opencode_framework.cli.app")
+        monkeypatch.setattr(
+            app_module,
+            "resolve_source",
+            lambda spec, env=None, allow_clone=True: (None, ["no local source"]),
+        )
+        with pytest.raises(typer.Exit):
+            app_module._sync_project_layer(dsh_harness, DSH_FREEHAND_TOOL_SPEC)
+        err = capsys.readouterr().err
+        assert "no local source" in err
+        assert "OCF_DSH_FREEHAND_SOURCE" in err
+
+    def test_warn_stale_external_template(
+        self, tmp_path, monkeypatch, tool_repo, dsh_harness, capsys
+    ):
+        import subprocess as sp
+
+        app_module = self._patch_source(monkeypatch, tool_repo)
+        app_module._sync_project_layer(dsh_harness, DSH_FREEHAND_TOOL_SPEC)
+        (tool_repo / "cordis.patch.yml").write_text("# preset v2\n")
+        sp.run(
+            ["git", "-c", "commit.gpgsign=false", "commit", "-am", "drift"],
+            cwd=tool_repo,
+            check=True,
+            capture_output=True,
+        )
+        app_module._warn_stale_project_template(dsh_harness, DSH_FREEHAND_TOOL_SPEC)
+        out = capsys.readouterr().out
+        assert "differ from the locked version" in out
+        assert "cordis.patch.yml" in out
+
+    def test_warn_stale_external_silent_when_source_unresolvable_note_only(
+        self, tmp_path, monkeypatch, dsh_harness, capsys
+    ):
+        """launch never clones: a missing source is a YELLOW note, not
+        an error (the project layer is already materialized)."""
+        import importlib
+
+        app_module = importlib.import_module("opencode_framework.cli.app")
+        monkeypatch.setattr(
+            app_module,
+            "resolve_source",
+            lambda spec, env=None, allow_clone=False: (
+                None,
+                ["no local source for dsh-freehand"],
+            ),
+        )
+        app_module._warn_stale_project_template(dsh_harness, DSH_FREEHAND_TOOL_SPEC)
+        err = capsys.readouterr().err
+        assert "no local source" in err
+        assert "differ from the locked version" not in capsys.readouterr().out
+
+
+class TestDiffSandboxDrift:
+    """The diff command's shadow-reconcile section (read-only)."""
+
+    def _harness(self, tmp_path: Path) -> Path:
+        """An opencode harness whose compose lost a managed line."""
+
+        from opencode_framework.generators.templates import TemplateHandler
+
+        config = tmp_path / ".opencode"
+        config.mkdir()
+        compose = TemplateHandler.render_compose_template(
+            repo_root_name=tmp_path.name,
+            optional_features=[],
+            agent_tool="opencode",
+        )
+        # Strip the managed ssh-agent env entry: a pre-change harness.
+        from opencode_framework.generators.templates import SSH_AGENT_SOCK_ENV_LINE
+
+        compose = compose.replace(f"{SSH_AGENT_SOCK_ENV_LINE}\n", "")
+        (config / "docker-compose.yaml").write_text(compose)
+        (config / ".env").write_text(
+            "OCF_AGENT_TOOL=opencode\nREMOTE_USER=root\n"
+            "OCF_LOCAL_FRAMEWORK_PATH=/nowhere\n"
+            "OCF_GLOBAL_CONFIG_PATH=\nOCF_GLOBAL_AUTH_PATH=\n"
+        )
+        (config / "devcontainer.json").write_text(
+            '{"features": {}, "initializeCommand": "echo stale"}\n'
+        )
+        return config
+
+    def _patch_env(self, monkeypatch, tmp_path: Path):
+        import importlib
+
+        app_module = importlib.import_module("opencode_framework.cli.app")
+        monkeypatch.setattr(app_module, "get_repo_root", lambda cwd: tmp_path)
+        monkeypatch.chdir(tmp_path)
+        return app_module
+
+    def test_diff_reports_sandbox_drift(self, tmp_path: Path, monkeypatch):
+        harness = self._harness(tmp_path)
+        app_module = self._patch_env(monkeypatch, tmp_path)
+
+        from typer.testing import CliRunner
+
+        result = CliRunner().invoke(app_module.app, ["diff", "--tool", "opencode"])
+        assert result.exit_code == 0, result.output
+        assert "Sandbox harness drift" in result.output
+        assert "docker-compose.yaml: would change" in result.output
+        # Read-only: the harness file is untouched.
+        from opencode_framework.generators.templates import SSH_AGENT_SOCK_ENV_LINE
+
+        assert (
+            SSH_AGENT_SOCK_ENV_LINE not in (harness / "docker-compose.yaml").read_text()
+        )
+
+    def test_diff_sandbox_drift_clean_harness(self, tmp_path: Path, monkeypatch):
+        harness = self._harness(tmp_path)
+        app_module = self._patch_env(monkeypatch, tmp_path)
+        # Reconcile for real (the same non-interactive path), making
+        # the harness reconcile-clean; diff then reports up to date.
+        from opencode_framework.sandbox.features import update_features
+
+        update_features(
+            harness, tmp_path.name, "opencode", docker_caps=False, same=True
+        )
+
+        from typer.testing import CliRunner
+
+        result = CliRunner().invoke(app_module.app, ["diff", "--tool", "opencode"])
+        assert result.exit_code == 0, result.output
+        assert "would change nothing" in result.output
+
+
+class TestMachineDefaultTool:
+    """The framework env file's OCF_AGENT_TOOL is the machine-default
+    tool: below --tool and CLI env overrides, above auto-detection."""
+
+    def _patch_framework_env(self, monkeypatch, values: dict):
+        import importlib
+
+        app_module = importlib.import_module("opencode_framework.cli.app")
+        monkeypatch.setattr(
+            app_module, "framework_env_values", lambda warnings=None: dict(values)
+        )
+        return app_module
+
+    def _patch_selector_deps(self, monkeypatch, tmp_path: Path):
+        import importlib
+
+        app_module = importlib.import_module("opencode_framework.cli.app")
+        monkeypatch.setattr(app_module, "get_repo_root", lambda cwd: tmp_path.resolve())
+        monkeypatch.chdir(tmp_path)
+        return app_module
+
+    def test_machine_default_selects_between_two_harnesses(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """Two valid harnesses + machine default → the default is used,
+        no prompt and no multiple-configs error."""
+        self._patch_selector_deps(monkeypatch, tmp_path)
+        app_module = self._patch_framework_env(
+            monkeypatch, {"OCF_AGENT_TOOL": "dsh-freehand"}
+        )
+        qwen = tmp_path / ".qwen"
+        qwen.mkdir()
+        (qwen / ".env").write_text("REMOTE_USER=root\nOCF_AGENT_TOOL=qwen\n")
+        dsh = tmp_path / ".dsh"
+        dsh.mkdir()
+        (dsh / ".env").write_text("REMOTE_USER=root\nOCF_AGENT_TOOL=dsh-freehand\n")
+
+        config_dir, spec = app_module._select_launch_target(
+            tmp_path, None, None, None, same=True
+        )
+
+        assert spec.name == "dsh-freehand"
+        assert config_dir == dsh
+
+    def test_machine_default_without_harness_falls_through(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """The machine file applies to every project: a tool without a
+        harness here falls through to auto-detection."""
+        self._patch_selector_deps(monkeypatch, tmp_path)
+        app_module = self._patch_framework_env(monkeypatch, {"OCF_AGENT_TOOL": "qwen"})
+        opencode = tmp_path / ".opencode"
+        opencode.mkdir()
+        (opencode / ".env").write_text("REMOTE_USER=root\nOCF_AGENT_TOOL=opencode\n")
+
+        config_dir, spec = app_module._select_launch_target(
+            tmp_path, None, None, None, same=True
+        )
+
+        assert spec.name == "opencode"
+
+    def test_cli_env_override_beats_machine_default(self, tmp_path: Path, monkeypatch):
+        self._patch_selector_deps(monkeypatch, tmp_path)
+        app_module = self._patch_framework_env(monkeypatch, {"OCF_AGENT_TOOL": "qwen"})
+        for tool, dirname in (("qwen", ".qwen"), ("opencode", ".opencode")):
+            config = tmp_path / dirname
+            config.mkdir()
+            (config / ".env").write_text(f"REMOTE_USER=root\nOCF_AGENT_TOOL={tool}\n")
+
+        config_dir, spec = app_module._select_launch_target(
+            tmp_path, None, None, ["OCF_AGENT_TOOL=opencode"], same=True
+        )
+
+        assert spec.name == "opencode"
+
+    def test_unsupported_machine_tool_warns_and_falls_through(
+        self, tmp_path: Path, monkeypatch, capsys
+    ):
+        self._patch_selector_deps(monkeypatch, tmp_path)
+        app_module = self._patch_framework_env(
+            monkeypatch, {"OCF_AGENT_TOOL": "not-a-tool"}
+        )
+        opencode = tmp_path / ".opencode"
+        opencode.mkdir()
+        (opencode / ".env").write_text("REMOTE_USER=root\nOCF_AGENT_TOOL=opencode\n")
+
+        warnings: list[str] = []
+        assert app_module._machine_default_tool(warnings=warnings) is None
+        assert any("not a supported tool" in note for note in warnings)
+
+        config_dir, spec = app_module._select_launch_target(
+            tmp_path, None, None, None, same=True
+        )
+        assert spec.name == "opencode"
+
+    def test_machine_default_drives_launch_output(self, tmp_path: Path, monkeypatch):
+        """launch (same wiring as reconfigure/diff) picks the machine
+        default between two harnesses and says so."""
+        import importlib
+
+        app_module = importlib.import_module("opencode_framework.cli.app")
+        self._patch_framework_env(monkeypatch, {"OCF_AGENT_TOOL": "dsh-freehand"})
+        qwen = tmp_path / ".qwen"
+        qwen.mkdir()
+        (qwen / "docker-compose.yaml").write_text(
+            "services:\n  qwen:\n    container_name: ocf_repo\n"
+        )
+        (qwen / ".env").write_text("REMOTE_USER=root\nOCF_AGENT_TOOL=qwen\n")
+        dsh = tmp_path / ".dsh"
+        dsh.mkdir()
+        (dsh / "docker-compose.yaml").write_text(
+            "services:\n  dsh-freehand:\n    container_name: ocf_repo\n"
+        )
+        (dsh / ".env").write_text("REMOTE_USER=root\nOCF_AGENT_TOOL=dsh-freehand\n")
+        (dsh / ".ocf-template.lock").write_text(
+            '{"source_commit": "' + "0" * 40 + '"}\n'
+        )
+        monkeypatch.setattr(app_module, "get_repo_root", lambda cwd: tmp_path.resolve())
+        monkeypatch.setattr(
+            app_module,
+            "validate_runtime_context",
+            lambda cwd, config_dirname, repo_root=None: (True, ""),
+        )
+        monkeypatch.setattr(app_module, "load_env_with_overrides", lambda **kw: {})
+        monkeypatch.setattr(app_module, "build_docker_env", lambda env, ctx: {})
+        monkeypatch.setattr(app_module, "load_image_id", lambda d: "sha256:cached")
+        monkeypatch.setattr(
+            app_module, "_inspect_image_id", lambda ref, env: "sha256:ok"
+        )
+
+        def mock_run(*args, **kw):
+            result = type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+            return result
+
+        monkeypatch.setattr(app_module.subprocess, "run", mock_run)
+        monkeypatch.chdir(tmp_path)
+
+        from typer.testing import CliRunner
+
+        result = CliRunner().invoke(app_module.app, ["launch"])
+
+        assert result.exit_code == 0, result.output
+        assert "machine default" in result.output
+
+
+class TestToolSourceEnvFromFile:
+    """Host-side tool-source keys (OCF_TOOLS_DIR / OCF_<TOOL>_SOURCE)
+    work from the framework env file; the process env wins over it."""
+
+    def test_file_value_used_by_resolve(self, tmp_path: Path, monkeypatch):
+        import importlib
+
+        app_module = importlib.import_module("opencode_framework.cli.app")
+        monkeypatch.setattr(
+            app_module,
+            "framework_env_values",
+            lambda warnings=None: {"OCF_TOOLS_DIR": str(tmp_path)},
+        )
+        monkeypatch.delenv("OCF_TOOLS_DIR", raising=False)
+
+        env, notes = app_module._tool_source_env()
+
+        assert env["OCF_TOOLS_DIR"] == str(tmp_path)
+        assert notes == []
+        from opencode_framework.agent.tool_source import tools_dir
+
+        assert tools_dir(env) == tmp_path
+
+    def test_process_env_beats_file(self, tmp_path: Path, monkeypatch):
+        import importlib
+
+        app_module = importlib.import_module("opencode_framework.cli.app")
+        monkeypatch.setattr(
+            app_module,
+            "framework_env_values",
+            lambda warnings=None: {"OCF_TOOLS_DIR": str(tmp_path / "from-file")},
+        )
+        monkeypatch.setenv("OCF_TOOLS_DIR", str(tmp_path / "from-process"))
+
+        env, _ = app_module._tool_source_env()
+
+        assert env["OCF_TOOLS_DIR"] == str(tmp_path / "from-process")

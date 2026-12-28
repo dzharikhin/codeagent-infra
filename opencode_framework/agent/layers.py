@@ -1,13 +1,15 @@
 """Agent config layers: global-layer discovery, stubs, project layers.
 
-Implements the layer wiring global < framework < project for each tool:
-resolves the global layer (host config file/dir, with framework stub
-fallback) and generates the qwen project layer (only-if-missing).
+Implements the layer wiring global < project for each tool: resolves
+the global layer (host config file/dir, with framework stub fallback).
+The project layer is materialized from the framework's project template
+(see ``agent.template``) — this module holds no project-layer generation
+anymore.
 """
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Tuple
 
 from opencode_framework.config import (
     get_local_config_root,
@@ -16,8 +18,6 @@ from opencode_framework.config import (
 )
 
 from .registry import ToolSpec
-
-QWEN_PROJECT_SETTINGS_STUB = "{}\n"
 
 
 def framework_stub_reference(
@@ -34,13 +34,42 @@ def framework_stub_reference(
         ``${OCF_LOCAL_FRAMEWORK_PATH}``-based reference when the repo is
         known and the stub file exists, else None
     """
+    return _stub_reference(spec.stub_relpath, framework_repo_path)
+
+
+def framework_auth_stub_reference(
+    spec: ToolSpec,
+    framework_repo_path: Optional[str],
+) -> Optional[str]:
+    """Build the .env reference to a tool's framework auth stub.
+
+    Uses ``auth_stub_relpath`` when the tool keeps a separate credentials
+    stub (dsh), else falls back to ``stub_relpath``.
+
+    Args:
+        spec: Tool spec providing the stub location.
+        framework_repo_path: Framework repo root, when known.
+
+    Returns:
+        ``${OCF_LOCAL_FRAMEWORK_PATH}``-based reference when the repo is
+        known and the stub file exists, else None.
+    """
+    relpath = spec.auth_stub_relpath or spec.stub_relpath
+    return _stub_reference(relpath, framework_repo_path)
+
+
+def _stub_reference(
+    relpath: Tuple[str, ...],
+    framework_repo_path: Optional[str],
+) -> Optional[str]:
+    """Build the .env reference to one framework stub file."""
     if not framework_repo_path:
         return None
-    stub = Path(framework_repo_path).joinpath("framework-config", *spec.stub_relpath)
+    stub = Path(framework_repo_path).joinpath("framework-config", *relpath)
     if not stub.is_file():
         return None
-    rel = "/".join(("framework-config", *spec.stub_relpath))
-    return f"${{OCF_LOCAL_FRAMEWORK_PATH}}/{rel}"
+    joined = "/".join(("framework-config", *relpath))
+    return f"${{OCF_LOCAL_FRAMEWORK_PATH}}/{joined}"
 
 
 @dataclass
@@ -167,46 +196,3 @@ def discover_global_layer(
         auth_path=str(auth_path) if auth_path else None,
         stub_path=stub_path,
     )
-
-
-def ensure_project_layer(spec: ToolSpec, config_dir: Path) -> Optional[Path]:
-    """Create the tool's project layer inside its config worktree, if it has one.
-
-    Only-if-missing by design: existing files are never overwritten, so
-    ``init --force`` preserves user edits. Tools without a generated
-    project layer (opencode uses its worktree files directly) are no-ops.
-
-    Args:
-        spec: tool spec identifying the tool.
-        config_dir: the tool's config worktree directory.
-
-    Returns:
-        Path to the created settings file, or None when it already
-        existed or the tool has no project layer.
-    """
-    if spec.name == "qwen":
-        return ensure_qwen_project_layer(config_dir)
-    return None
-
-
-def ensure_qwen_project_layer(config_dir: Path) -> Optional[Path]:
-    """Create the qwen project layer (``<config_dir>/settings.json``) if absent.
-
-    The qwen config worktree root is the native ``.qwen/`` directory, so
-    the project settings file sits at the worktree root. Only-if-missing
-    by design: an existing file is never overwritten, so ``init --force``
-    preserves user edits.
-
-    Args:
-        config_dir: qwen config worktree directory (``.qwen/``).
-
-    Returns:
-        Path to the created settings file, or None when it already
-        existed.
-    """
-    settings_path = config_dir / "settings.json"
-    if settings_path.exists():
-        return None
-    settings_path.parent.mkdir(parents=True, exist_ok=True)
-    settings_path.write_text(QWEN_PROJECT_SETTINGS_STUB)
-    return settings_path
