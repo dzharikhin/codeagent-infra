@@ -162,8 +162,12 @@ All commands require a valid framework repository (installed via
 
 Multiple harnesses coexist — one per tool (`.opencode/`, `.qwen/`, `.dsh/`),
 each with its own `.env`, container, volumes, image tag. Launch target
-precedence: `--tool` > auto-detect (exactly one valid config) > interactive
-prompt; multiple valid configs without a TTY or `--tool` is a hard error.
+precedence: `--tool` > an `OCF_AGENT_TOOL` override from `-e`/`--env-file` >
+the machine-default tool from the framework env file
+(`$XDG_CONFIG_HOME/ocframework/.env`, selected only when a valid harness
+for it exists; an unsupported name warns and is ignored) > auto-detect
+(exactly one valid config) > interactive prompt; multiple valid configs
+without a TTY or `--tool` is a hard error.
 Args after `--` pass through to the agent binary; generated documentation
 commands always include `--tool <name>`.
 
@@ -224,8 +228,11 @@ comes in two models, selected per tool by `ToolSpec.content_source`:
   development (a new ToolSpec with hardcoded knowledge), not
   configuration. The tool repo is usable standalone outside ocframework.
 
-Source resolution (`agent/tool_source.py`, host-side process env only —
-the container never sees the source, the content lives in the worktree):
+Source resolution (`agent/tool_source.py`; the env mapping merges the
+framework env file — `$XDG_CONFIG_HOME/ocframework/.env` — under the
+process environment, so both places define the same keys and the
+process env wins; the container never sees the source, the content
+lives in the worktree):
 `OCF_<TOOL>_SOURCE` (e.g. `OCF_DSH_FREEHAND_SOURCE`) — a per-tool
 override pointing at an existing repository, read-only for the framework
 (the dev case: the developer's working clone; never fetched, never
@@ -276,7 +283,8 @@ tool-specific ones must be prefixed.
 |---|---|
 | shared (no prefix) | `REMOTE_USER`, `XDG_*` |
 | sandbox | `OCF_IMAGE_ID`, `OCF_LOCAL_FRAMEWORK_PATH`, `OCF_LOCAL_PROJECTS_DIR`, `OCF_LOCAL_REPO_ROOT`, `OCF_REMOTE_FRAMEWORK_CONFIG_PATH`, `OCF_SESSION_SUFFIX`, `OCF_NPMRC_PATH`, `OCF_M2_SETTINGS_PATH`, `OCF_GITCONFIG_PATH`, `OCF_SSH_DIR_PATH`, `OCF_SSH_AGENT_DIR` |
-| tool sources (host process env only, never in `.env`/compose — the container never sees a source) | `OCF_TOOLS_DIR` (base dir of framework-managed tool-repo clones, default `~/.ocframework/tools`), `OCF_<TOOL>_SOURCE` (per-tool read-only override, e.g. `OCF_DSH_FREEHAND_SOURCE`) |
+| framework env file (`$XDG_CONFIG_HOME/ocframework/.env`, machine-wide, lowest env layer) | `OCF_AGENT_TOOL` (machine-default tool — init prompt default and the launch target between several harnesses; an unsupported name warns and is ignored), any shared values (e.g. `OCF_LOCAL_PROJECTS_DIR`) |
+| tool sources (host process env or the framework env file — the process env wins; never in harness `.env`/compose, the container never sees a source) | `OCF_TOOLS_DIR` (base dir of framework-managed tool-repo clones, default `~/.ocframework/tools`), `OCF_<TOOL>_SOURCE` (per-tool read-only override, e.g. `OCF_DSH_FREEHAND_SOURCE`) |
 | agent tool | `OCF_AGENT_TOOL`, `OCF_AGENT_VERSION` |
 | agent layers | `OCF_GLOBAL_CONFIG_PATH` (dir for opencode, file for qwen/dsh-freehand), `OCF_GLOBAL_AUTH_PATH` (opencode, dsh-freehand) |
 | agent defaults via env | `OCF_MAIN_MODEL`, `OCF_BUILD_MODEL`, `OCF_SMALL_MODEL` (opt-in `models` feature, default off; keys always present in `.env` — empty value = off, never deleted, because qwen's framework settings reference the vars; custom values survive toggles, missing keys healed by `reconfigure`) |

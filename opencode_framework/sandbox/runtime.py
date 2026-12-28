@@ -11,6 +11,7 @@ from typing import Dict, List, Mapping, Optional, Tuple
 
 from dotenv import dotenv_values
 
+from opencode_framework.agent.tool_source import TOOLS_DIR_ENV
 from opencode_framework.config import get_local_home
 from opencode_framework.generators.templates import SSH_AGENT_SOCKET_NAME
 from opencode_framework.git_ops import get_repo_root, is_inside_git_tree
@@ -141,6 +142,7 @@ def load_env_with_overrides(
     override_env_path: Optional[Path] = None,
     cli_env_vars: Optional[List[str]] = None,
     global_env_path: Optional[Path] = None,
+    framework_env_path: Optional[Path] = None,
     warnings: Optional[List[str]] = None,
 ) -> Dict[str, str]:
     """Load environment with proper precedence and interpolation.
@@ -149,10 +151,13 @@ def load_env_with_overrides(
     across all sources together.
 
     Precedence (lowest to highest):
-    1. Global env file (if provided, e.g., ~/.config/opencode/.env)
-    2. Base .env file
-    3. Override file (if provided)
-    4. CLI environment variables
+    1. Framework env file (``$XDG_CONFIG_HOME/ocframework/.env`` —
+       machine-wide values shared by every harness; tool-source keys
+       are dropped from this layer, the container never sees a source)
+    2. Global env file of the tool (if provided, e.g., ~/.config/opencode/.env)
+    3. Base .env file
+    4. Override file (if provided)
+    5. CLI environment variables
 
     Supports:
     - Comments (#)
@@ -165,7 +170,9 @@ def load_env_with_overrides(
         base_env_path: Path to base .env file
         override_env_path: Optional override env file
         cli_env_vars: Optional list of KEY=VALUE strings from CLI
-        global_env_path: Optional path to global env file (lowest priority)
+        global_env_path: Optional path to the tool's global env file
+        framework_env_path: Optional path to the framework-wide env
+            file (lowest priority)
         warnings: Optional list to collect warning messages
 
     Returns:
@@ -178,7 +185,27 @@ def load_env_with_overrides(
     """
     merged_env: Dict[str, str] = {}
 
-    # 0. Load global env (lowest priority, best-effort)
+    # 0. Load the framework-wide env (lowest priority, best-effort).
+    # Its tool-source keys are host-side machine preferences steering
+    # clone resolution in the host commands (see agent.tool_source);
+    # they never reach the container, so they are dropped here.
+    if framework_env_path and framework_env_path.exists():
+        try:
+            framework_env_raw = dotenv_values(framework_env_path, interpolate=False)
+            framework_env: Dict[str, str] = {
+                k: v if v is not None else ""
+                for k, v in framework_env_raw.items()
+                if k != TOOLS_DIR_ENV
+                and not (k.startswith("OCF_") and k.endswith("_SOURCE"))
+            }
+            merged_env.update(framework_env)
+        except Exception as e:
+            if warnings is not None:
+                warnings.append(
+                    f"Skipping framework env file {framework_env_path}: {e}"
+                )
+
+    # 0.5. Load global env (low priority, best-effort)
     if global_env_path and global_env_path.exists():
         try:
             global_env_raw = dotenv_values(global_env_path, interpolate=False)

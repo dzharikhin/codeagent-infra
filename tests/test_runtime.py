@@ -411,6 +411,94 @@ class TestLoadEnvWithOverrides:
 
         assert result["FULL_URL"] == "http://localhost/api/v1"
 
+    def test_framework_env_is_lowest_layer(self, tmp_path: Path):
+        """The framework env file loses to every other source."""
+        framework_env = tmp_path / "framework.env"
+        framework_env.write_text("SHARED=framework\nBASE_ONLY=framework\n")
+        global_env = tmp_path / "global.env"
+        global_env.write_text("SHARED=global\n")
+        base_env = tmp_path / ".env"
+        base_env.write_text("SHARED=base\n")
+        override_env = tmp_path / "override.env"
+        override_env.write_text("SHARED=override\n")
+
+        result = load_env_with_overrides(
+            base_env,
+            override_env,
+            ["SHARED=cli"],
+            global_env_path=global_env,
+            framework_env_path=framework_env,
+        )
+
+        assert result["SHARED"] == "cli"
+        assert result["BASE_ONLY"] == "framework"
+
+    def test_framework_env_below_tool_global(self, tmp_path: Path):
+        framework_env = tmp_path / "framework.env"
+        framework_env.write_text("KEY=framework\n")
+        global_env = tmp_path / "global.env"
+        global_env.write_text("KEY=global\n")
+        base_env = tmp_path / ".env"
+        base_env.write_text("UNRELATED=1\n")
+
+        result = load_env_with_overrides(
+            base_env,
+            global_env_path=global_env,
+            framework_env_path=framework_env,
+        )
+
+        assert result["KEY"] == "global"
+
+    def test_framework_env_missing_file_is_noop(self, tmp_path: Path):
+        base_env = tmp_path / ".env"
+        base_env.write_text("KEY=base\n")
+
+        result = load_env_with_overrides(
+            base_env,
+            framework_env_path=tmp_path / "no-such-framework.env",
+        )
+
+        assert result == {"KEY": "base"}
+
+    def test_framework_env_tool_source_keys_are_stripped(self, tmp_path: Path):
+        """Tool-source keys are host-side machine preferences: they
+        steer clone resolution in the host commands and must never
+        reach the container env."""
+        framework_env = tmp_path / "framework.env"
+        framework_env.write_text(
+            "OCF_TOOLS_DIR=/host/tools\n"
+            "OCF_DSH_FREEHAND_SOURCE=/host/dsh-freehand\n"
+            "OCF_SOME_TOOL_SOURCE=/host/some\n"
+            "SHARED=kept\n"
+        )
+        base_env = tmp_path / ".env"
+        base_env.write_text("UNRELATED=1\n")
+
+        result = load_env_with_overrides(
+            base_env,
+            framework_env_path=framework_env,
+        )
+
+        assert "OCF_TOOLS_DIR" not in result
+        assert "OCF_DSH_FREEHAND_SOURCE" not in result
+        assert "OCF_SOME_TOOL_SOURCE" not in result
+        assert result["SHARED"] == "kept"
+
+    def test_framework_env_interpolates_into_base(self, tmp_path: Path):
+        """Base .env references resolve against the framework layer —
+        the merged interpolation pass covers it."""
+        framework_env = tmp_path / "framework.env"
+        framework_env.write_text("OCF_SHARED_ROOT=/opt/shared\n")
+        base_env = tmp_path / ".env"
+        base_env.write_text("PROJECT_PATH=${OCF_SHARED_ROOT}/project\n")
+
+        result = load_env_with_overrides(
+            base_env,
+            framework_env_path=framework_env,
+        )
+
+        assert result["PROJECT_PATH"] == "/opt/shared/project"
+
 
 class TestParseCliEnvVars:
     """Tests for CLI environment variable parsing."""

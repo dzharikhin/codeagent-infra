@@ -113,7 +113,12 @@ scripts).
 
 The `init` command generates `.opencode/.env` with placeholder values. Edit this file to configure environment variables for your project.
 
-You can also use a global environment file at `~/.config/opencode/.env` for opencode projects (on Unix-like systems) or `%APPDATA%\opencode\.env` on Windows; qwen projects use `~/.qwen/.env`, dsh-freehand projects use `~/.dsh/.env`. This file is automatically loaded if present, with the lowest priority.
+You can also use a **framework env file** at `~/.config/ocframework/.env` (or `$XDG_CONFIG_HOME/ocframework/.env`): machine-wide values shared by every harness, loaded with the lowest priority. It has two host-side roles beyond shared variables:
+
+- `OCF_AGENT_TOOL=dsh-freehand` there is the **machine-default tool** — the default of `init`'s tool prompt and the launch target when a project carries several harnesses and neither `--tool` nor `-e OCF_AGENT_TOOL=...` names one (an unsupported name is a warning, never an error).
+- `OCF_TOOLS_DIR` and `OCF_<TOOL>_SOURCE` (e.g. `OCF_DSH_FREEHAND_SOURCE`) there configure **tool-repo clone resolution** for every host command (`init`/`reconfigure`/`launch`/`diff`); the process environment wins over the file, and these keys never reach the container. Interpolation works (`${HOME}/tools`, `${VAR:-default}`).
+
+A per-tool global environment file is also auto-loaded: `~/.config/opencode/.env` for opencode projects (on Unix-like systems) or `%APPDATA%\opencode\.env` on Windows; qwen projects use `~/.qwen/.env`, dsh-freehand projects use `~/.dsh/.env`. This file is automatically loaded if present, with the next-lowest priority.
 
 At launch time, you can override environment variables:
 
@@ -126,11 +131,13 @@ ocframework launch -e API_KEY=secret123 -e DEBUG=true
 ```
 
 Environment precedence (lowest to highest):
-1. Global env file (`~/.config/opencode/.env` for opencode, `~/.qwen/.env` for qwen,
+1. Framework env file (`~/.config/ocframework/.env` — machine-wide; tool-source
+keys are host-side only and never reach the container)
+2. Global env file (`~/.config/opencode/.env` for opencode, `~/.qwen/.env` for qwen,
 `~/.dsh/.env` for dsh-freehand; auto-loaded)
-2. Base `.opencode/.env` file
-3. Override file (`--env-file`)
-4. Command-line variables (`-e KEY=VALUE`)
+3. Base `.opencode/.env` file
+4. Override file (`--env-file`)
+5. Command-line variables (`-e KEY=VALUE`)
 
 The framework supports variable interpolation in `.env` files: `$VAR`, `${VAR}`, and `${VAR:-default}` syntax.
 

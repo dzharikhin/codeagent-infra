@@ -58,7 +58,12 @@ from opencode_framework.agent.tool_source import (
     tool_source_env_name,
     update_source,
 )
-from opencode_framework.config import discover_global_settings, host_ssh_dir_path
+from opencode_framework.config import (
+    discover_global_settings,
+    framework_env_path,
+    framework_env_values,
+    host_ssh_dir_path,
+)
 from opencode_framework.exceptions import PortAllocationError
 from opencode_framework.generators.documentation import DocumentationGenerator
 from opencode_framework.generators.orchestrator import GenerationOrchestrator
@@ -161,6 +166,60 @@ def _print_version_info() -> None:
     else:
         expected_dsh_auth = expected_global_auth_path(DSH_FREEHAND_TOOL_SPEC)
         typer.echo(f"expected dsh-freehand credentials path: {expected_dsh_auth}")
+
+
+def _machine_default_tool(
+    warnings: Optional[List[str]] = None,
+) -> Optional[str]:
+    """Read the machine-default agent tool from the framework env file.
+
+    ``OCF_AGENT_TOOL`` in ``~/.config/ocframework/.env`` selects the
+    tool used when neither ``--tool`` nor a CLI env override names one
+    (init's prompt default and the launch target when several valid
+    harnesses exist). An unsupported name is a YELLOW warning and no
+    default — a machine-wide preference must never hard-fail a launch.
+
+    Args:
+        warnings: Optional list collecting notes (file read issues,
+            unsupported tool names).
+
+    Returns:
+        The validated tool name, or None when absent/invalid.
+    """
+    notes: List[str] = []
+    value = (framework_env_values(warnings=notes).get(AGENT_TOOL_KEY) or "").strip()
+    for note in notes:
+        if warnings is not None:
+            warnings.append(note)
+    if not value:
+        return None
+    if value not in SUPPORTED_TOOLS:
+        if warnings is not None:
+            warnings.append(
+                f"{AGENT_TOOL_KEY}={value!r} from the framework env file is "
+                f"not a supported tool (choose one of: "
+                f"{', '.join(sorted(SUPPORTED_TOOLS))}); ignoring it"
+            )
+        return None
+    return value
+
+
+def _tool_source_env() -> Tuple[Dict[str, str], List[str]]:
+    """Build the env mapping for host-side tool-source resolution.
+
+    The framework env file's values (``OCF_TOOLS_DIR``,
+    ``OCF_<TOOL>_SOURCE``) provide machine-wide defaults; the process
+    environment wins over them, so a one-off
+    ``OCF_TOOLS_DIR=... ocframework launch`` overrides the persistent
+    file.
+
+    Returns:
+        (merged env mapping, notes from the file read).
+    """
+    notes: List[str] = []
+    merged: Dict[str, str] = framework_env_values(warnings=notes)
+    merged.update(os.environ)  # process env wins over the file
+    return merged, notes
 
 
 def _peek_env_agent_tool(
@@ -277,10 +336,13 @@ def _select_launch_target(
     """Select the config worktree and ToolSpec to launch.
 
     Precedence: the --tool option wins; otherwise an OCF_AGENT_TOOL
-    override from -e/--env or --env-file; otherwise the single valid
-    config directory is auto-selected (prompted when several exist).
-    Config directories whose .env contradicts the tool their name implies
-    are never launched; they get a re-init remediation instead.
+    override from -e/--env or --env-file; otherwise the machine-default
+    tool from the framework env file (``~/.config/ocframework/.env``,
+    selected only when a valid harness for it exists in this project);
+    otherwise the single valid config directory is auto-selected
+    (prompted when several exist). Config directories whose .env
+    contradicts the tool their name implies are never launched; they
+    get a re-init remediation instead.
 
     Args:
         repo_root: project repository root.
@@ -323,6 +385,26 @@ def _select_launch_target(
 
     valid = [loc for loc in locations if loc.valid]
     invalid = [loc for loc in locations if not loc.valid]
+
+    # Machine-default tool (framework env file): below explicit --tool
+    # and CLI env overrides, above auto-detection. Selected only when a
+    # valid harness for that tool exists; otherwise the selection falls
+    # through silently (the machine file applies to every project, most
+    # of which carry only a subset of the tools).
+    machine_warnings: List[str] = []
+    machine_tool = _machine_default_tool(warnings=machine_warnings)
+    for note in machine_warnings:
+        typer.secho(f"Warning: {note}", fg=typer.colors.YELLOW, err=True)
+    if machine_tool is not None:
+        machine_loc = next(
+            (loc for loc in valid if loc.spec.name == machine_tool), None
+        )
+        if machine_loc is not None:
+            spec = machine_loc.spec
+            typer.echo(
+                f"Using {spec.name} config at {spec.config_dirname}/ (machine default)"
+            )
+            return machine_loc.config_dir, spec
 
     if len(valid) == 1:
         loc = valid[0]
@@ -525,7 +607,9 @@ def _template_source_repo(
     """
     if spec.content_source is None:
         return _framework_repo_path(), []
-    return resolve_source(spec, allow_clone=allow_clone)
+    env, file_notes = _tool_source_env()
+    source_repo, notes = resolve_source(spec, env=env, allow_clone=allow_clone)
+    return source_repo, file_notes + notes
 
 
 def _echo_source_notes(notes: List[str]) -> None:
@@ -734,8 +818,9 @@ def _sync_project_layer(config_dir: Path, spec: ToolSpec) -> None:
             (reconfigure is the update path and must fail loudly).
     """
     if spec.content_source is not None:
-        new_head, notes = update_source(spec)
-        _echo_source_notes(notes)
+        env, file_notes = _tool_source_env()
+        new_head, notes = update_source(spec, env=env)
+        _echo_source_notes(file_notes + notes)
         if new_head is not None:
             typer.echo(f"Updated the {spec.name} tool source to {new_head[:12]}.")
     source_repo = _require_template_source(
@@ -895,9 +980,13 @@ def init(
     repo_path = Path.cwd()
 
     if tool is None:
+        prompt_warnings: List[str] = []
+        default_tool = _machine_default_tool(warnings=prompt_warnings) or DEFAULT_TOOL
+        for note in prompt_warnings:
+            typer.secho(f"Warning: {note}", fg=typer.colors.YELLOW, err=True)
         tool = typer.prompt(
             "\nAgent CLI tool (opencode | qwen | dsh-freehand)",
-            default=DEFAULT_TOOL,
+            default=default_tool,
             type=str,
         )
     spec = resolve_tool_or_exit(tool)
@@ -2303,8 +2392,10 @@ def launch(
     Builds the devcontainer image (if needed) and runs the agent using
     docker compose. The config worktree is chosen by --tool when given,
     else by an OCF_AGENT_TOOL override from -e/--env or --env-file, else
-    by auto-detecting the single valid config directory (a prompt is
-    shown when several exist).
+    by the machine-default tool from the framework env file
+    (~/.config/ocframework/.env, when a valid harness for it exists),
+    else by auto-detecting the single valid config directory (a prompt
+    is shown when several exist).
 
     The selected config worktree must be clean: launch refuses to start
     when it has uncommitted changes (staged, unstaged or untracked;
@@ -2327,11 +2418,16 @@ def launch(
     and launch fails fast with a clear error when a port is already taken.
 
     Environment variables are loaded with precedence (lowest to highest):
-    1. Global env file (~/.config/opencode/.env for opencode, ~/.qwen/.env
-       for qwen, ~/.dsh/.env for dsh; auto-loaded if present)
-    2. Base <config-dir>/.env file
-    3. Override file (--env-file)
-    4. Command-line variables (-e KEY=VALUE)
+    1. Framework env file (~/.config/ocframework/.env — machine-wide
+       values shared by every harness; its OCF_AGENT_TOOL is the
+       machine-default tool, and tool-source keys OCF_TOOLS_DIR /
+       OCF_<TOOL>_SOURCE are host-side only and never reach the
+       container)
+    2. Global env file (~/.config/opencode/.env for opencode, ~/.qwen/.env
+       for qwen, ~/.dsh/.env for dsh-freehand; auto-loaded if present)
+    3. Base <config-dir>/.env file
+    4. Override file (--env-file)
+    5. Command-line variables (-e KEY=VALUE)
 
     Supports:
     - Variable interpolation: $VAR, ${VAR}, ${VAR:-default}
@@ -2451,6 +2547,7 @@ def launch(
             override_env_path=env_file,
             cli_env_vars=env_vars,
             global_env_path=global_env_path,
+            framework_env_path=framework_env_path(),
             warnings=warnings,
         )
     except EnvError as e:
@@ -2988,6 +3085,7 @@ def reconfigure(
         final_env = load_env_with_overrides(
             base_env_path=env_path,
             global_env_path=global_env_path,
+            framework_env_path=framework_env_path(),
             warnings=warnings,
         )
     except EnvError as e:

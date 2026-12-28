@@ -4278,7 +4278,7 @@ class TestExternalToolLayer:
         monkeypatch.setattr(
             app_module,
             "resolve_source",
-            lambda spec, allow_clone=True: (tool_repo, []),
+            lambda spec, env=None, allow_clone=True: (tool_repo, []),
         )
         return app_module
 
@@ -4320,7 +4320,7 @@ class TestExternalToolLayer:
         monkeypatch.setattr(
             app_module,
             "resolve_source",
-            lambda spec, allow_clone=True: (None, ["no local source"]),
+            lambda spec, env=None, allow_clone=True: (None, ["no local source"]),
         )
         with pytest.raises(typer.Exit):
             app_module._sync_project_layer(dsh_harness, DSH_FREEHAND_TOOL_SPEC)
@@ -4358,7 +4358,7 @@ class TestExternalToolLayer:
         monkeypatch.setattr(
             app_module,
             "resolve_source",
-            lambda spec, allow_clone=False: (
+            lambda spec, env=None, allow_clone=False: (
                 None,
                 ["no local source for dsh-freehand"],
             ),
@@ -4440,3 +4440,187 @@ class TestDiffSandboxDrift:
         result = CliRunner().invoke(app_module.app, ["diff", "--tool", "opencode"])
         assert result.exit_code == 0, result.output
         assert "would change nothing" in result.output
+
+
+class TestMachineDefaultTool:
+    """The framework env file's OCF_AGENT_TOOL is the machine-default
+    tool: below --tool and CLI env overrides, above auto-detection."""
+
+    def _patch_framework_env(self, monkeypatch, values: dict):
+        import importlib
+
+        app_module = importlib.import_module("opencode_framework.cli.app")
+        monkeypatch.setattr(
+            app_module, "framework_env_values", lambda warnings=None: dict(values)
+        )
+        return app_module
+
+    def _patch_selector_deps(self, monkeypatch, tmp_path: Path):
+        import importlib
+
+        app_module = importlib.import_module("opencode_framework.cli.app")
+        monkeypatch.setattr(app_module, "get_repo_root", lambda cwd: tmp_path.resolve())
+        monkeypatch.chdir(tmp_path)
+        return app_module
+
+    def test_machine_default_selects_between_two_harnesses(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """Two valid harnesses + machine default → the default is used,
+        no prompt and no multiple-configs error."""
+        self._patch_selector_deps(monkeypatch, tmp_path)
+        app_module = self._patch_framework_env(
+            monkeypatch, {"OCF_AGENT_TOOL": "dsh-freehand"}
+        )
+        qwen = tmp_path / ".qwen"
+        qwen.mkdir()
+        (qwen / ".env").write_text("REMOTE_USER=root\nOCF_AGENT_TOOL=qwen\n")
+        dsh = tmp_path / ".dsh"
+        dsh.mkdir()
+        (dsh / ".env").write_text("REMOTE_USER=root\nOCF_AGENT_TOOL=dsh-freehand\n")
+
+        config_dir, spec = app_module._select_launch_target(
+            tmp_path, None, None, None, same=True
+        )
+
+        assert spec.name == "dsh-freehand"
+        assert config_dir == dsh
+
+    def test_machine_default_without_harness_falls_through(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """The machine file applies to every project: a tool without a
+        harness here falls through to auto-detection."""
+        self._patch_selector_deps(monkeypatch, tmp_path)
+        app_module = self._patch_framework_env(monkeypatch, {"OCF_AGENT_TOOL": "qwen"})
+        opencode = tmp_path / ".opencode"
+        opencode.mkdir()
+        (opencode / ".env").write_text("REMOTE_USER=root\nOCF_AGENT_TOOL=opencode\n")
+
+        config_dir, spec = app_module._select_launch_target(
+            tmp_path, None, None, None, same=True
+        )
+
+        assert spec.name == "opencode"
+
+    def test_cli_env_override_beats_machine_default(self, tmp_path: Path, monkeypatch):
+        self._patch_selector_deps(monkeypatch, tmp_path)
+        app_module = self._patch_framework_env(monkeypatch, {"OCF_AGENT_TOOL": "qwen"})
+        for tool, dirname in (("qwen", ".qwen"), ("opencode", ".opencode")):
+            config = tmp_path / dirname
+            config.mkdir()
+            (config / ".env").write_text(f"REMOTE_USER=root\nOCF_AGENT_TOOL={tool}\n")
+
+        config_dir, spec = app_module._select_launch_target(
+            tmp_path, None, None, ["OCF_AGENT_TOOL=opencode"], same=True
+        )
+
+        assert spec.name == "opencode"
+
+    def test_unsupported_machine_tool_warns_and_falls_through(
+        self, tmp_path: Path, monkeypatch, capsys
+    ):
+        self._patch_selector_deps(monkeypatch, tmp_path)
+        app_module = self._patch_framework_env(
+            monkeypatch, {"OCF_AGENT_TOOL": "not-a-tool"}
+        )
+        opencode = tmp_path / ".opencode"
+        opencode.mkdir()
+        (opencode / ".env").write_text("REMOTE_USER=root\nOCF_AGENT_TOOL=opencode\n")
+
+        warnings: list[str] = []
+        assert app_module._machine_default_tool(warnings=warnings) is None
+        assert any("not a supported tool" in note for note in warnings)
+
+        config_dir, spec = app_module._select_launch_target(
+            tmp_path, None, None, None, same=True
+        )
+        assert spec.name == "opencode"
+
+    def test_machine_default_drives_launch_output(self, tmp_path: Path, monkeypatch):
+        """launch (same wiring as reconfigure/diff) picks the machine
+        default between two harnesses and says so."""
+        import importlib
+
+        app_module = importlib.import_module("opencode_framework.cli.app")
+        self._patch_framework_env(monkeypatch, {"OCF_AGENT_TOOL": "dsh-freehand"})
+        qwen = tmp_path / ".qwen"
+        qwen.mkdir()
+        (qwen / "docker-compose.yaml").write_text(
+            "services:\n  qwen:\n    container_name: ocf_repo\n"
+        )
+        (qwen / ".env").write_text("REMOTE_USER=root\nOCF_AGENT_TOOL=qwen\n")
+        dsh = tmp_path / ".dsh"
+        dsh.mkdir()
+        (dsh / "docker-compose.yaml").write_text(
+            "services:\n  dsh-freehand:\n    container_name: ocf_repo\n"
+        )
+        (dsh / ".env").write_text("REMOTE_USER=root\nOCF_AGENT_TOOL=dsh-freehand\n")
+        (dsh / ".ocf-template.lock").write_text(
+            '{"source_commit": "' + "0" * 40 + '"}\n'
+        )
+        monkeypatch.setattr(app_module, "get_repo_root", lambda cwd: tmp_path.resolve())
+        monkeypatch.setattr(
+            app_module,
+            "validate_runtime_context",
+            lambda cwd, config_dirname, repo_root=None: (True, ""),
+        )
+        monkeypatch.setattr(app_module, "load_env_with_overrides", lambda **kw: {})
+        monkeypatch.setattr(app_module, "build_docker_env", lambda env, ctx: {})
+        monkeypatch.setattr(app_module, "load_image_id", lambda d: "sha256:cached")
+        monkeypatch.setattr(
+            app_module, "_inspect_image_id", lambda ref, env: "sha256:ok"
+        )
+
+        def mock_run(*args, **kw):
+            result = type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+            return result
+
+        monkeypatch.setattr(app_module.subprocess, "run", mock_run)
+        monkeypatch.chdir(tmp_path)
+
+        from typer.testing import CliRunner
+
+        result = CliRunner().invoke(app_module.app, ["launch"])
+
+        assert result.exit_code == 0, result.output
+        assert "machine default" in result.output
+
+
+class TestToolSourceEnvFromFile:
+    """Host-side tool-source keys (OCF_TOOLS_DIR / OCF_<TOOL>_SOURCE)
+    work from the framework env file; the process env wins over it."""
+
+    def test_file_value_used_by_resolve(self, tmp_path: Path, monkeypatch):
+        import importlib
+
+        app_module = importlib.import_module("opencode_framework.cli.app")
+        monkeypatch.setattr(
+            app_module,
+            "framework_env_values",
+            lambda warnings=None: {"OCF_TOOLS_DIR": str(tmp_path)},
+        )
+        monkeypatch.delenv("OCF_TOOLS_DIR", raising=False)
+
+        env, notes = app_module._tool_source_env()
+
+        assert env["OCF_TOOLS_DIR"] == str(tmp_path)
+        assert notes == []
+        from opencode_framework.agent.tool_source import tools_dir
+
+        assert tools_dir(env) == tmp_path
+
+    def test_process_env_beats_file(self, tmp_path: Path, monkeypatch):
+        import importlib
+
+        app_module = importlib.import_module("opencode_framework.cli.app")
+        monkeypatch.setattr(
+            app_module,
+            "framework_env_values",
+            lambda warnings=None: {"OCF_TOOLS_DIR": str(tmp_path / "from-file")},
+        )
+        monkeypatch.setenv("OCF_TOOLS_DIR", str(tmp_path / "from-process"))
+
+        env, _ = app_module._tool_source_env()
+
+        assert env["OCF_TOOLS_DIR"] == str(tmp_path / "from-process")
