@@ -84,7 +84,10 @@ from opencode_framework.git_ops import (
 )
 from opencode_framework.preflight import run_preflight_checks
 from opencode_framework.sandbox.compose import ComposeGenerator
-from opencode_framework.sandbox.devcontainer import DevcontainerGenerator
+from opencode_framework.sandbox.devcontainer import (
+    DEVCONTAINER_LOCK_FILENAME,
+    DevcontainerGenerator,
+)
 from opencode_framework.sandbox.features import is_interactive, update_features
 from opencode_framework.sandbox.net import (
     SERVER_HOST_PORT_MAX,
@@ -579,6 +582,19 @@ def _require_clean_config(
         fg=typer.colors.YELLOW,
         err=True,
     )
+    # Porcelain lines are "XY <path>"; the lock's path part marks the
+    # build-written pin file, which deserves its own explanation.
+    if any(line[3:] == DEVCONTAINER_LOCK_FILENAME for line in changes):
+        typer.secho(
+            "Note: devcontainer-lock.json pins the feature digests and is "
+            "(re)written by the devcontainer CLI during builds — a change "
+            "here typically follows 'launch --force' or a rebuild. Commit "
+            "it to keep the fresh pins, or 'git checkout -- "
+            f"{spec.config_dirname}/{DEVCONTAINER_LOCK_FILENAME}' to "
+            "restore the previous ones.",
+            fg=typer.colors.YELLOW,
+            err=True,
+        )
     raise typer.Exit(1)
 
 
@@ -2647,6 +2663,16 @@ def launch(
 
     if force and remove_image_id(config_dir):
         typer.echo("Removed cached image ID; image will be rebuilt.")
+
+    # --force means a fresh build, so the lock file's pinned feature
+    # digests must go too: while it exists, the devcontainer CLI resolves
+    # each feature by its locked digest instead of the version tag in
+    # devcontainer.json. The rebuild re-resolves the tags and rewrites
+    # the lock; a corrupt lock heals the same way.
+    lock_path = config_dir / DEVCONTAINER_LOCK_FILENAME
+    if force and lock_path.exists():
+        lock_path.unlink()
+        typer.echo("Removed devcontainer-lock.json; features will re-resolve.")
 
     image_id = load_image_id(config_dir)
     if image_id and _inspect_image_id(image_id, subprocess_env):

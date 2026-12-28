@@ -112,8 +112,15 @@ All commands require a valid framework repository (installed via
   `ports:` are published via `--service-ports` after a pre-flight host-port
   probe (taken port → hard error with remediation). Rebuilds
   the image when the cached reference is missing; `--force` also deletes
-  the cache and container. A dirty config worktree (`runtime_data/`
-  excluded, fail-open on git errors) is a hard error unless `--allow-dirty`.
+  the cache, container and `devcontainer-lock.json` — the lock pins the
+  resolved feature digests (while it exists, the devcontainer CLI ignores
+  the version tags), so removing it is what makes the rebuild actually
+  re-resolve features; the rebuild rewrites the lock, and the fresh pins
+  are reviewed via the actualize commit (a corrupt lock heals the same
+  way). A dirty config worktree (`runtime_data/`
+  excluded, fail-open on git errors) is a hard error unless `--allow-dirty`
+  (the error adds an explanatory note when the dirt is the lock file,
+  which the CLI itself writes during builds).
   A bare interactive opencode launch appends `--standalone` (v2: a private
   server that dies with the client; `ToolSpec.tui_args`, skipped when the
   user passes args after `--`). dsh-freehand's ACP mode runs the root
@@ -142,7 +149,8 @@ All commands require a valid framework repository (installed via
   fetched). Prompts are interactive-TTY only; `--same` forces
   non-interactive.
   Upstream drift (newer base image, agent `latest` release) is not
-  detected — `launch --force` forces a fresh build.
+  detected — `launch --force` forces a fresh build (features re-resolve
+  via the lock removal; the base image tag stays Docker-cache-governed).
 - `ocframework diff [--tool <t>]` — preview drift read-only in two
   sections: the project-template merge (per-file outcomes, against the
   template's source repo — framework repo for profiles, tool-repo clone
@@ -322,7 +330,10 @@ tool-specific ones must be prefixed.
   one branch in two worktrees); reuse if it exists, else create an orphan.
 - The framework never auto-commits; `launch` refuses a dirty config
   worktree (registered per `git worktree list`; fail-open on git errors) —
-  commit/stash/discard, or pass `--allow-dirty`.
+  commit/stash/discard, or pass `--allow-dirty`. `devcontainer-lock.json`
+  is no exemption: the CLI writes it during builds, but its digests are
+  supply-chain input, so unreviewed changes block launch (the error
+  explains the file; `launch --force` is the sanctioned refresh).
 
 ### Per-Tool Naming
 

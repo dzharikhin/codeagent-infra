@@ -10,6 +10,12 @@ from opencode_framework.generators.templates import (
     TemplateHandler,
 )
 
+# Lock file the devcontainer CLI writes next to devcontainer.json during
+# builds: it pins the resolved feature digests (the version tags in
+# devcontainer.json are ignored for matching entries). ``launch --force``
+# removes it so the rebuild re-resolves features.
+DEVCONTAINER_LOCK_FILENAME = "devcontainer-lock.json"
+
 
 def _printf_script_stage(script_lines: Tuple[str, ...]) -> str:
     """Render script lines into a Dockerfile ``RUN printf`` stage.

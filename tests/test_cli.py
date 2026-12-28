@@ -1008,6 +1008,73 @@ class TestLaunchAttachRemoveFeature:
 
         assert result.exit_code == 0
 
+    def test_launch_force_removes_devcontainer_lock(self, tmp_path: Path, monkeypatch):
+        """--force must delete devcontainer-lock.json before the build.
+
+        While the lock exists, the devcontainer CLI resolves features by
+        the locked digests instead of the version tags, so a forced
+        rebuild must remove it first.
+        """
+        self._setup_repo(tmp_path)
+        lock_path = tmp_path / ".opencode" / "devcontainer-lock.json"
+        lock_path.write_text('{"features": {}}\n')
+
+        lock_state_at_build = {}
+        app_module = self._patch_launch_deps(
+            monkeypatch, tmp_path, attach_rc=0, inspect_status=None
+        )
+        monkeypatch.setattr(
+            app_module,
+            "_build_image",
+            lambda *a, **kw: (
+                lock_state_at_build.update(exists=lock_path.exists()) or "sha256:new"
+            ),
+        )
+
+        from typer.testing import CliRunner
+
+        result = CliRunner().invoke(app_module.app, ["launch", "--force"])
+
+        assert result.exit_code == 0
+        assert not lock_path.exists()
+        assert lock_state_at_build == {"exists": False}
+        assert "Removed devcontainer-lock.json" in result.output
+
+    def test_launch_force_without_lock_proceeds(self, tmp_path: Path, monkeypatch):
+        """--force on a harness without a lock file must not fail."""
+        self._setup_repo(tmp_path)
+        app_module = self._patch_launch_deps(
+            monkeypatch, tmp_path, attach_rc=0, inspect_status=None
+        )
+
+        from typer.testing import CliRunner
+
+        result = CliRunner().invoke(app_module.app, ["launch", "--force"])
+
+        assert result.exit_code == 0
+        assert "Removed devcontainer-lock.json" not in result.output
+
+    def test_launch_without_force_keeps_devcontainer_lock(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """A plain launch must never touch the lock file."""
+        self._setup_repo(tmp_path)
+        lock_path = tmp_path / ".opencode" / "devcontainer-lock.json"
+        lock_content = '{"features": {}}\n'
+        lock_path.write_text(lock_content)
+
+        app_module = self._patch_launch_deps(
+            monkeypatch, tmp_path, attach_rc=0, inspect_status=None
+        )
+
+        from typer.testing import CliRunner
+
+        result = CliRunner().invoke(app_module.app, ["launch"])
+
+        assert result.exit_code == 0
+        assert lock_path.read_text() == lock_content
+        assert "Removed devcontainer-lock.json" not in result.output
+
     def test_launch_missing_cached_image_rebuilds(self, tmp_path: Path, monkeypatch):
         """A cached image absent from Docker must trigger an automatic rebuild."""
         self._setup_repo(tmp_path)
@@ -2798,6 +2865,70 @@ class TestLaunchDirtyConfig:
         assert result.exit_code == 1
         assert "uncommitted changes in .opencode/" in result.output
         assert captured == []
+
+    def test_dirty_lock_error_shows_hint(self, tmp_path: Path, monkeypatch):
+        """A dirty devcontainer-lock.json gets the build-artifact hint."""
+        self._make_config(tmp_path)
+        app_module, captured = self._patch_launch_deps(
+            monkeypatch,
+            tmp_path,
+            dirty_lines=[" D devcontainer-lock.json"],
+        )
+
+        result = self._invoke(app_module, ["launch"])
+
+        assert result.exit_code == 1
+        assert " D devcontainer-lock.json" in result.output
+        assert "pins the feature digests" in result.output
+        assert "git checkout -- .opencode/devcontainer-lock.json" in result.output
+        assert captured == []
+
+    def test_dirty_untracked_lock_shows_hint(self, tmp_path: Path, monkeypatch):
+        """An untracked (first-build) lock gets the same hint."""
+        self._make_config(tmp_path)
+        app_module, captured = self._patch_launch_deps(
+            monkeypatch,
+            tmp_path,
+            dirty_lines=["?? devcontainer-lock.json"],
+        )
+
+        result = self._invoke(app_module, ["launch"])
+
+        assert result.exit_code == 1
+        assert "?? devcontainer-lock.json" in result.output
+        assert "pins the feature digests" in result.output
+
+    def test_dirty_lock_with_other_changes_shows_hint(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """The hint fires alongside unrelated dirty files."""
+        self._make_config(tmp_path)
+        app_module, captured = self._patch_launch_deps(
+            monkeypatch,
+            tmp_path,
+            dirty_lines=["M  .env", " D devcontainer-lock.json"],
+        )
+
+        result = self._invoke(app_module, ["launch"])
+
+        assert result.exit_code == 1
+        assert "M  .env" in result.output
+        assert "pins the feature digests" in result.output
+
+    def test_dirty_without_lock_no_hint(self, tmp_path: Path, monkeypatch):
+        """Dirty files other than the lock do not get the lock hint."""
+        self._make_config(tmp_path)
+        app_module, captured = self._patch_launch_deps(
+            monkeypatch,
+            tmp_path,
+            dirty_lines=["M  .env", "?? notes.txt"],
+        )
+
+        result = self._invoke(app_module, ["launch"])
+
+        assert result.exit_code == 1
+        assert "--allow-dirty" in result.output
+        assert "pins the feature digests" not in result.output
 
 
 class TestUsageCommandsHint:
