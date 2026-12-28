@@ -1018,7 +1018,7 @@ class TestDetectDaemonRootless:
         assert detect_daemon_rootless({}) is True
 
     def test_rootless_bare_entry_true(self, monkeypatch):
-        """A bare 'rootless' entry (podman-compatible CLIs) returns True."""
+        """A bare 'rootless' entry returns True."""
         self._patch(monkeypatch, stdout='["rootless", "seccomp"]')
         assert detect_daemon_rootless({}) is True
 

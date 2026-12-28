@@ -38,7 +38,7 @@ from opencode_framework.sandbox.runtime import (
 # Shared feature catalog (key, human-readable description).
 # Order matters: it defines the prompt order and is reused by the init wizard.
 AVAILABLE_FEATURES: List[Tuple[str, str]] = [
-    ("docker", "Docker CLI (rootless Podman engine)"),
+    ("docker", "Docker engine (docker.io, compose v2, buildx)"),
     ("python", "Python + Poetry + uv"),
     ("nodejs", "Node.js + npm"),
     ("java", "Java (JDK)"),

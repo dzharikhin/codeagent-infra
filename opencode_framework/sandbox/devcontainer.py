@@ -100,11 +100,10 @@ class DevcontainerGenerator(FileGenerator):
     #       script remounts /proc/sys rw (rootful bridge networking
     #       writes ip_forward et al; the inherited ro flag is the outer
     #       rootless daemon legacy), shadows /sys/fs/cgroup, and then
-    #       does the one thing podman could not: enables the cgroup
-    #       controllers. runc (cgroupfs driver, no systemd here)
-    #       enables controllers in the cgroup-namespace root subtree_
-    #       control; the kernel no-internal-process rule blocks domain
-    #       controllers (memory) while any process lives in the root,
+    #       enables the cgroup controllers. runc (cgroupfs driver, no
+    #       systemd here) enables controllers in the cgroup-namespace root
+    #       subtree_ control; the kernel no-internal-process rule blocks
+    #       domain controllers (memory) while any process lives in the root,
     #       and once runc hit that wall it left /docker in threaded
     #       mode and every resource-flagged docker run failed with
     #       "cannot enter cgroupv2 /sys/fs/cgroup/docker with domain
@@ -116,8 +115,7 @@ class DevcontainerGenerator(FileGenerator):
     #       after a runc write has poisoned the state, process moves
     #       themselves fail (EOPNOTSUPP) until the controllers are
     #       disabled again. Every step is tolerant: without them plain
-    #       docker runs still work, limits are just ignored - the same
-    #       degraded state podman shipped (cgroups = "disabled").
+    #       docker runs still work, limits are just ignored.
     #     * standard mode (rootful outer daemon, agent vscode): Rootless
     #       Docker proper - dockerd-rootless.sh starts dockerd under
     #       rootlesskit (pasta/slirp4netns networking) as the

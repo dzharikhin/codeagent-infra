@@ -80,7 +80,7 @@ DOCKER_DATA_ROOT_TARGET = "/home/vscode/.local/share/docker"
 # Container path of the docker feature's data root in caps mode
 # (rootless outer daemon): the agent is root and dockerd runs confined
 # by the outer rootlesskit userns, whose classic data root root writes
-# freely. Same target the pre-podman docker-in-docker harnesses used.
+# freely.
 DOCKER_CAPS_DATA_ROOT_TARGET = "/var/lib/docker"
 
 # Container path of the docker feature's Docker-compatible API socket.
@@ -211,12 +211,10 @@ DOCKER_HOST_LINE = "DOCKER_HOST=unix:///var/run/docker.sock"
 # testcontainers) at the sandbox daemon via the canonical
 # /var/run/docker.sock symlink (the daemon binds /tmp/ocf-docker.sock;
 # the image bakes the symlink). Explicit and deterministic: with a real
-# dockerd the value is also simply correct for every client — unlike
-# the podman compat socket, where it additionally papered over
-# testcontainers' host-network probing. The interpolated form keeps
-# GRADLE_OPTS-style overrides: a custom DOCKER_HOST set in the config
-# .env (auto-loaded by compose next to the compose file) or via launch
-# -e/--env beats the pinned default, while the entry itself never
+# dockerd the value is simply correct for every client. The interpolated
+# form keeps GRADLE_OPTS-style overrides: a custom DOCKER_HOST set in the
+# config .env (auto-loaded by compose next to the compose file) or via
+# launch -e/--env beats the pinned default, while the entry itself never
 # touches the host-side subprocess env. Managed like the mount lines:
 # fresh render and compose reconciler emit the exact same string.
 DOCKER_HOST_ENV_LINE = "      - DOCKER_HOST=${DOCKER_HOST:-unix:///var/run/docker.sock}"
@@ -840,7 +838,7 @@ class TemplateHandler:
         # Mount order must match ComposeGenerator.rebuild_features exactly,
         # so a fresh render is reconcile-clean: npmrc + gitconfig mirrors
         # (always on, tool-agnostic, /dev/null fallback), python venv,
-        # Java build tools, Podman storage, ssh per-file mirrors
+        # Java build tools, Docker storage, ssh per-file mirrors
         # (feature-gated, only when the host ~/.ssh exists — no
         # /dev/null fallback for file mounts; private key material is
         # never in the allowlist).

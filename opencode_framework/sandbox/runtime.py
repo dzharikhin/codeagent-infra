@@ -642,8 +642,8 @@ def detect_daemon_rootless(subprocess_env: Dict[str, str]) -> Optional[bool]:
         return None
 
     # Moby renders SecurityOptions as "name=..." strings (e.g.
-    # "name=seccomp,profile=builtin", "name=rootless"); podman-compatible
-    # CLIs may emit bare entries ("rootless"). Accept both shapes.
+    # "name=seccomp,profile=builtin", "name=rootless"); other CLIs may
+    # emit bare entries ("rootless"). Accept both shapes.
     for option in security_options:
         if not isinstance(option, str):
             continue
