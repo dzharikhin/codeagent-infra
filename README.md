@@ -29,35 +29,38 @@ See [vision.md](vision.md) for project goals, scope, and architecture.
 
 ## Rootless Docker Configuration
 
-When using rootless Docker (the default `DOCKER_CONTEXT=rootless`), containers may need access to the host machine. This is required for use cases like accessing MCPs (Model Context Protocol servers) running on your host machine from IDEs or other tools.
+When using rootless Docker (the default `DOCKER_CONTEXT=rootless`), the daemon and its containers sit behind a user-mode network stack — rootlesskit with `slirp4netns` or `pasta`. For the network to work well (especially for containers reaching the host), that stack may need tuning; the steps below are the usual ones. The typical use case is accessing MCPs (Model Context Protocol servers) running on your host machine from IDEs or other tools.
 
 ### Configure Host Access
 
-1. **Add to daemon.json**:
+1. **Enable host loopback via systemd**, optionally selecting pasta as the network driver:
+   ```sh
+   systemctl --user edit docker.service
+   ```
+
+   Add to the override:
+   ```ini
+   [Service]
+   Environment="DOCKERD_ROOTLESS_ROOTLESSKIT_NET=pasta"
+   Environment="DOCKERD_ROOTLESS_ROOTLESSKIT_DISABLE_HOST_LOOPBACK=false"
+   ```
+
+   By default containers cannot reach services bound to the host's `127.0.0.1`; the second line opens that via the `10.0.2.2` gateway. The first line switches the stack to pasta, the actively maintained driver (omit it to stay on the default slirp4netns). The equivalent flag form also works and can carry other rootlesskit flags: `Environment="DOCKERD_ROOTLESS_ROOTLESSKIT_FLAGS=--disable-host-loopback=false"`.
+
+2. **Add to daemon.json**:
    ```json
    {
      "host-gateway-ips": ["10.0.2.2"]
    }
    ```
 
-2. **Enable host loopback** via systemd:
-   ```sh
-   systemctl --user edit docker.service
-   ```
-   
-   Add this line to the override:
-   ```ini
-   [Service]
-   Environment="DOCKERD_ROOTLESS_ROOTLESSKIT_DISABLE_HOST_LOOPBACK=false"
-   ```
-   
-   Then reload:
+3. **Reload**:
    ```sh
    systemctl --user daemon-reload
    systemctl --user restart docker
    ```
 
-This allows containers to reach the host using `host.docker.internal` or the configured gateway IP.
+This allows containers to reach the host using `host.docker.internal` or the configured gateway IP. More knobs of the same family (notably `DOCKERD_ROOTLESS_ROOTLESSKIT_MTU`, default 65520 — set it to the host's MTU if connections hang on VPNs) are documented in the `dockerd-rootless.sh` script.
 
 ## Installation
 
